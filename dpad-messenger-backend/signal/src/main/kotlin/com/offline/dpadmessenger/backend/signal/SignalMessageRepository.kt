@@ -424,6 +424,17 @@ class SignalMessageRepository(
         sendMessage(roomId, failed.body, failed.replyToId)
     }
 
+    /** Replace the attachment of an in-flight message (its CDN pointer arriving). */
+    private fun updateAttachment(roomId: String, messageId: String, attachment: Attachment) {
+        val current = messagesByRoom.value.toMutableMap()
+        val list = current[roomId]?.toMutableList() ?: return
+        val idx = list.indexOfFirst { it.id == messageId }
+        if (idx < 0) return
+        list[idx] = list[idx].copy(attachment = attachment)
+        current[roomId] = list
+        messagesByRoom.value = current
+    }
+
     /** Flip the status (and optionally timestamp) of an in-flight message. */
     private fun updateStatus(
         roomId: String,
@@ -663,25 +674,19 @@ class SignalMessageRepository(
         val recipient = roomId.removePrefix("sig:dm:")
         if (!isGroup && recipient == roomId) return false
 
-        // Upload + encrypt first (also caches a local plaintext copy so the
-        // bubble can render immediately).
-        val uploaded = attachments.upload(contentUri) ?: return false
+        // Read the file and cache a local copy first — that is all the bubble needs.
+        // A file that can't be read gives nothing to show, as before.
+        val prepared = attachments.prepare(contentUri) ?: return false
 
         val tentativeId = java.util.UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
+        // No download token yet: the CDN pointer only exists after the upload. The
+        // bubble shows the local copy meanwhile.
         val localAttachment = Attachment(
-            kind = SignalAttachments.kindFor(uploaded.contentType),
-            mimeType = uploaded.contentType,
-            name = uploaded.fileName.orEmpty(),
-            downloadToken = SignalAttachments.AttachmentToken(
-                cdnNumber = uploaded.cdnNumber,
-                cdnKey = uploaded.cdnKey,
-                key = uploaded.key,
-                digest = uploaded.digest,
-                size = uploaded.size,
-                contentType = uploaded.contentType,
-            ).encode(),
-            localPath = uploaded.localPath,
+            kind = SignalAttachments.kindFor(prepared.contentType),
+            mimeType = prepared.contentType,
+            name = prepared.fileName.orEmpty(),
+            localPath = prepared.localPath,
         )
         val tentative = Message(
             id = tentativeId,
@@ -694,8 +699,36 @@ class SignalMessageRepository(
             isOutgoing = true,
             attachment = localAttachment,
         )
+        // SENDING bubble BEFORE the upload, exactly as sendMessage() shows a text
+        // bubble before the network. It used to be appended only after a
+        // successful upload, so a failed upload (e.g. the server's HTTP 400 for a
+        // missing uploadLength, 20 Nov) left no bubble at all: the photo and its
+        // caption simply vanished from the composer. Now the bubble stays, FAILED,
+        // as a failed text send does.
         appendLocal(roomId, tentative)
         bumpSummary(roomId, tentative)
+
+        val uploaded = attachments.upload(prepared)
+        if (uploaded == null) {
+            updateStatus(roomId, tentativeId, MessageStatus.FAILED)
+            return false
+        }
+        // The CDN pointer exists now: record it, so the bubble's attachment is the
+        // same as before this change once the upload has happened.
+        updateAttachment(
+            roomId,
+            tentativeId,
+            localAttachment.copy(
+                downloadToken = SignalAttachments.AttachmentToken(
+                    cdnNumber = uploaded.cdnNumber,
+                    cdnKey = uploaded.cdnKey,
+                    key = uploaded.key,
+                    digest = uploaded.digest,
+                    size = uploaded.size,
+                    contentType = uploaded.contentType,
+                ).encode(),
+            ),
+        )
 
         return try {
             val bodyOrNull = cap.ifEmpty { null }
