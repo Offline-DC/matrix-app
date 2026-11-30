@@ -123,12 +123,28 @@ object SmartTxtOnboardingPage {
 val LocalOnboardingProgress = compositionLocalOf<Float?> { null }
 
 /**
+ * The bar's fill on the send-from cards (6.4 / 6.5) alone, which Figma draws
+ * shorter than the rest of the step: 136 px against 6.2's 188 (owner, 30 Nov:
+ * "Match Figma"). Its own local rather than the launcher picking one fill from
+ * [SmartTxtOnboardingPage.current]: the picker publishes HANDLES from a
+ * LaunchedEffect, after its first frame is drawn, so a fill keyed on it showed
+ * 188 for that frame and then dropped to 136 (review, 30 Nov). Null outside
+ * setup, or with a launcher that doesn't provide it; the cards then draw
+ * [LocalOnboardingProgress]'s fill, as they did before.
+ */
+val LocalOnboardingHandlesProgress = compositionLocalOf<Float?> { null }
+
+/**
  * The setup progress bar as the launcher's kit draws it: 8 px at the very
- * top, the #262625 track and a #38ABFC fill with a rounded right end.
+ * top, the #262625 track and a #38ABFC fill with a rounded right end. Nothing
+ * when [fraction] is null (outside setup).
  */
 @Composable
-internal fun ObProgressBar(modifier: Modifier = Modifier) {
-    val fraction = LocalOnboardingProgress.current ?: return
+internal fun ObProgressBar(
+    modifier: Modifier = Modifier,
+    fraction: Float? = LocalOnboardingProgress.current,
+) {
+    fraction ?: return
     Box(modifier.fillMaxWidth().height(8.dp).background(ObTrack)) {
         val filled = fraction.coerceIn(0f, 1f)
         if (filled > 0f) {
@@ -164,7 +180,10 @@ private val ObDark = Color(0xFF0F0F0F)        // primary/background
 private val ObOnDark = Color(0xFFFAFAF0)      // primary/text strong
 private val ObOnDarkWeak = Color(0xFFB4B4AD)  // primary/text weak
 private val ObSky = Color(0xFF38ABFC)         // fixed/sky-looking
-private val ObCardFill = Color(0xFFE3DE86)    // fixed/fill (#14140C at 10 %) over the page
+// fixed/fill, the variable 6.4 / 6.5 bind their unfocused cards to: #14140C
+// at 15 % (0x26), drawn over the page, about #D8D380 there. Was #E3DE86, the
+// same ink at 10 %, until the owner asked for the file's variable (30 Nov).
+private val ObCardFill = Color(0x2614140C)
 private val ObTrack = Color(0xFF262625)       // progress track, as the launcher kit's
 
 private val ObExtraBold = FontFamily(Font(R.font.helvetica_now_display_extrabold, FontWeight.ExtraBold))
@@ -199,7 +218,12 @@ private val ObSmallStyle = TextStyle(fontFamily = ObMedium, fontWeight = FontWei
 /**
  * "onboarding - 6.2" (2913:3425): "enter ur 2-factor code", six 30×43 sky
  * cells on a 216×59 #0F0F0F plate (radius 12, padding 8, cells 4 px apart,
- * radius 4), the next cell outlined 1 px in sunscreen, soft-left "resend" only.
+ * radius 4), the next cell outlined 1 px in sunscreen, soft-right "skip" only.
+ * There is no "resend" key, as the frame draws none (owner, 30 Nov: "Match
+ * Figma"; it was on soft-left from 12 Nov). [onResend] is unused here now; it
+ * is kept so the caller needs no change in this pass. A code that never arrives
+ * still has a way on: Back on the empty box returns to the filled-in form,
+ * whose "sign in" makes Apple send a new one, and "skip" stays.
  *
  * The frame has no "verify" key, so the code goes in as soon as the sixth
  * digit lands, the way pairing's four digits do. Digits are typed on the
@@ -297,8 +321,8 @@ internal fun OnboardingTwoFactorPage(
             )
         }
     }
-    // "resend" on the left, "skip" on the right — frame 6.2 draws both (the
-    // skip restored 16 Nov, with the rest of setup's skips). Skip is the same
+    // "skip" on the right, as frame 6.2 draws it (the skip restored 16 Nov,
+    // with the rest of setup's skips; no "resend" since 30 Nov). Skip is the same
     // gesture the sign-in page's own skip makes: a back press, which the
     // launcher turns into "skip sign in?" and confirms there. Mirrors
     // SmartTxtSetupScreen's binding, including dropping the key when there is
@@ -306,7 +330,6 @@ internal fun OnboardingTwoFactorPage(
     val backDispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current
         ?.onBackPressedDispatcher
     SoftKeys(
-        left = SoftKey(if (resending) "sending..." else "resend") { if (!resending) onResend() },
         right = if (backDispatcher == null) null else SoftKey("skip") { backDispatcher.onBackPressed() },
     )
 }
@@ -316,7 +339,7 @@ internal fun OnboardingTwoFactorPage(
  * settings" / "choose where new conversations start from", then the user's
  * handles as radio cards at (12, 148), 214 px wide, 4 px apart. The focused card
  * is #0F0F0F with its label in #FAFAF0; the phone number's card also carries
- * "ur smartphone number" in #B4B4AD; the others are #E3DE86 with dark labels.
+ * "ur smartphone number" in #B4B4AD; the others are fixed/fill with dark labels.
  * Up / down move the focus; centre "select" puts the dot in the focused card's
  * radio (6.5), and a moment later the choice is saved and [onContinue] runs, as
  * the old picker's "continue" did.
@@ -420,7 +443,10 @@ internal fun OnboardingHandlePicker(onContinue: () -> Unit) {
                 }
             }
             // Drawn last, so a heading scrolled up goes under the bar.
-            ObProgressBar(Modifier.align(Alignment.TopStart))
+            ObProgressBar(
+                Modifier.align(Alignment.TopStart),
+                fraction = LocalOnboardingHandlesProgress.current ?: LocalOnboardingProgress.current,
+            )
         }
     }
     SoftKeys(center = SoftKey("select") { select() })

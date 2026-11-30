@@ -146,6 +146,13 @@ fun SmartTxtSetupScreen(
     var appleId by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
 
+    // Setup's auto sign-in from the phone's Type Sync texts (autoSignInAction,
+    // back on 24 Nov 2026): held after a failure until a value changes, and
+    // whether each box's last value came from Type Sync rather than the keys.
+    var autoSignInHeld by remember { mutableStateOf(false) }
+    var appleIdWhole by remember { mutableStateOf(false) }
+    var passwordWhole by remember { mutableStateOf(false) }
+
     var twoFactorCode by remember { mutableStateOf("") }
     // Set while the 2FA provider is awaiting a code from the UI; Verify/Back
     // complete it (code / null).
@@ -269,6 +276,9 @@ fun SmartTxtSetupScreen(
                         ack(SmartTxtLoginAck.FAILED)
                     } else if (manual) {
                         error = result.message
+                        // Don't let setup's auto sign-in send these same values
+                        // again; see autoSignInAction (the "password loop").
+                        autoSignInHeld = true
                         step = SignInStep.CREDENTIALS
                     } else {
                         // iPhone route: no error page on the flip. The person is
@@ -330,13 +340,15 @@ fun SmartTxtSetupScreen(
     // is up, so it can cover the ones with nothing to press with its Figma
     // pages. Outside setup, nothing changes.
     //
-    // It also used to move from the Apple ID box to the password box and sign
-    // in by itself once the smartphone had pasted both in over Type Sync, since
-    // the launcher's pages hid this form's keys. Removed 17 Nov: the launcher
-    // no longer covers the form (the iMessage step is back on the flip), so its
-    // "sign in" key is right there; and it took any edit that added more than
-    // one letter at once for a paste, so a T9 word typed into the Apple ID box
-    // would have jumped to the password box mid-address.
+    // It also moves from the Apple ID box to the password box and signs in by
+    // itself once the smartphone has sent both over Type Sync (autoSignInAction,
+    // below). That was removed on 17-18 Nov (b509829): the launcher no longer
+    // covered the form, so its "sign in" key was right there, and the rule took
+    // any edit that added more than one letter at once for a paste, so a T9
+    // word typed into the Apple ID box would have jumped to the password box
+    // mid-address. Back on 24 Nov for the phone apps that still send both and
+    // wait for the flip to sign in, keyed on text the launcher hands over from
+    // Type Sync (SmartTxtFieldBridge.offerTypeSyncText), never on the edit.
     val inOnboarding = com.offline.dpadmessenger.ui.components.LocalOnboardingContinue.current != null
     // Leaving this screen ends what it published: without this the last page
     // (often CREDENTIALS) outlived it, so the next pass's launcher read a stale
@@ -357,6 +369,101 @@ fun SmartTxtSetupScreen(
             step == SignInStep.FSA -> SmartTxtOnboardingPage.SECURITY_KEY
             else -> SmartTxtOnboardingPage.SIGNING_IN
         }
+    }
+    // Setup only: move to the password box, then sign in, as the phone's Type
+    // Sync texts arrive (autoSignInAction, the rule until 18 Nov, back for the
+    // phone apps that still rely on it).
+    LaunchedEffect(appleId, password, step, signingIn, error, inOnboarding, autoSignInHeld, appleIdWhole, passwordWhole) {
+        when (autoSignInAction(
+            inSetup = inOnboarding,
+            onForm = step == SignInStep.CREDENTIALS,
+            signingIn = signingIn,
+            showingError = error != null,
+            heldAfterFailure = autoSignInHeld,
+            appleIdBlank = appleId.isBlank(),
+            passwordEmpty = password.isEmpty(),
+            appleIdWhole = appleIdWhole,
+            passwordWhole = passwordWhole,
+        )) {
+            AutoSignInAction.FOCUS_PASSWORD -> {
+                delay(ONBOARDING_FIELD_SETTLE_MS)
+                runCatching { passwordFr.requestFocus() }
+            }
+            AutoSignInAction.SIGN_IN -> {
+                // The pause only lets a slow relay finish. Never a second
+                // login while one is still unwinding (a 2FA back-out).
+                delay(ONBOARDING_SIGN_IN_SETTLE_MS)
+                if (registration?.isActive != true) startRegistration()
+            }
+            AutoSignInAction.NOTHING -> Unit
+        }
+    }
+    // The phone's Type Sync texts, handed over by the launcher
+    // (SmartTxtFieldBridge.offerTypeSyncText) while this form is in setup, on
+    // the form, with no error and no sign-in running — and only while this
+    // screen is in front: a form left behind HOME must not take text meant for
+    // the app in front. Anything it declines the launcher pastes as before.
+    // The value SETS a box (typeSyncBox says which), as the iPhone prompt's
+    // values do, so a value sent again replaces rather than appends; the Apple
+    // ID is trimmed, the password never.
+    val takeTypeSyncText by androidx.compose.runtime.rememberUpdatedState<(String) -> Boolean> { text ->
+        val onForm = inOnboarding && step == SignInStep.CREDENTIALS && error == null &&
+            !signingIn && registration?.isActive != true
+        if (!onForm) {
+            false
+        } else {
+            val box = typeSyncBox(
+                appleIdBlank = appleId.isBlank(),
+                appleIdFromPhone = appleIdWhole,
+                passwordEmpty = password.isEmpty(),
+                focused = com.offline.dpadmessenger.backend.smarttxt.SmartTxtFieldBridge.focused.value,
+                sameAsAppleId = appleId.isNotBlank() && text.trim() == appleId.trim(),
+            )
+            when (box) {
+                com.offline.dpadmessenger.backend.smarttxt.SmartTxtTextField.APPLE_ID -> {
+                    val v = text.trim()
+                    if (v != appleId) autoSignInHeld = false
+                    appleId = v
+                    appleIdWhole = true
+                }
+                com.offline.dpadmessenger.backend.smarttxt.SmartTxtTextField.PASSWORD -> {
+                    if (text != password) autoSignInHeld = false
+                    password = text
+                    passwordWhole = true
+                }
+            }
+            true
+        }
+    }
+    @Suppress("DEPRECATION")
+    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val sink: (String) -> Boolean = { takeTypeSyncText(it) }
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME ->
+                    com.offline.dpadmessenger.backend.smarttxt.SmartTxtFieldBridge.setTypeSyncSink(sink)
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE ->
+                    com.offline.dpadmessenger.backend.smarttxt.SmartTxtFieldBridge.clearTypeSyncSink(sink)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            com.offline.dpadmessenger.backend.smarttxt.SmartTxtFieldBridge.clearTypeSyncSink(sink)
+        }
+    }
+    // Text the phone sent while setup was still on its way here waits in the
+    // bridge until this form can take it (29 Nov). The sink set on resume
+    // hands it over, except when this form came back from the background:
+    // resume comes a frame before the recomposition into setup's mode, so the
+    // sink still refuses. Once composed ready (setup, the Apple ID and password
+    // page, nothing showing or running), this says so and the bridge tries
+    // again. After composition, so the sink reads this composition's state.
+    val readyForTypeSync = inOnboarding && step == SignInStep.CREDENTIALS && error == null && !signingIn
+    LaunchedEffect(readyForTypeSync) {
+        if (readyForTypeSync) com.offline.dpadmessenger.backend.smarttxt.SmartTxtFieldBridge.typeSyncFormReady()
     }
     // Use the launcher's Helvetica (Helvetica Now Text) across the whole sign-in
     // flow by overriding the typography styles this screen, DpadButton, and
@@ -420,9 +527,9 @@ fun SmartTxtSetupScreen(
                 AutoFocus(if (password.isNotEmpty()) passwordFr else appleIdFr)
                 SignInPage(
                     appleId = appleId,
-                    onAppleIdChange = { appleId = it; error = null },
+                    onAppleIdChange = { if (it != appleId) autoSignInHeld = false; appleIdWhole = false; appleId = it; error = null },
                     password = password,
-                    onPasswordChange = { password = it; error = null },
+                    onPasswordChange = { if (it != password) autoSignInHeld = false; passwordWhole = false; password = it; error = null },
                     appleIdFr = appleIdFr,
                     passwordFr = passwordFr,
                     signingIn = signingIn,
@@ -466,6 +573,10 @@ fun SmartTxtSetupScreen(
                         pending2fa = null
                         if (deferred != null) {
                             cancelledByUser = true
+                            // Hold setup's auto sign-in until a value changes,
+                            // or it sends the same values to Apple again and
+                            // every Back brings a new 2FA prompt (10 Nov review).
+                            autoSignInHeld = true
                         }
                         step = homeStep()
                         // Cancel the registration coroutine's await.
@@ -501,6 +612,10 @@ fun SmartTxtSetupScreen(
                         pending2fa = null
                         if (deferred != null) {
                             cancelledByUser = true
+                            // Hold setup's auto sign-in until a value changes,
+                            // or it sends the same values to Apple again and
+                            // every Back brings a new 2FA prompt (10 Nov review).
+                            autoSignInHeld = true
                         }
                         step = homeStep()
                         // Cancel the registration coroutine's await.
@@ -1799,3 +1914,9 @@ private fun SpeechBubble(
  * iPhone's prompt lagging noticeably behind the box.
  */
 private const val FIELD_FOCUS_SETTLE_MS = 150L
+
+/** Before moving to the password box after the phone's Apple ID (autoSignInAction). */
+private const val ONBOARDING_FIELD_SETTLE_MS = 0L
+
+/** Before signing in after the phone's password: lets a slow relay finish (autoSignInAction). */
+private const val ONBOARDING_SIGN_IN_SETTLE_MS = 800L
