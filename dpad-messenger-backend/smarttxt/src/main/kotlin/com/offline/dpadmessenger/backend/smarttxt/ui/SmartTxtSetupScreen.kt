@@ -418,11 +418,20 @@ fun SmartTxtSetupScreen(
                 passwordEmpty = password.isEmpty(),
                 focused = com.offline.dpadmessenger.backend.smarttxt.SmartTxtFieldBridge.focused.value,
                 sameAsAppleId = appleId.isNotBlank() && text.trim() == appleId.trim(),
+                // A corrected Apple ID replaces the one in its box instead of
+                // being signed in as the password (1 Dec 2026).
+                looksLikeAppleId = looksLikeAppleId(text),
             )
             when (box) {
                 com.offline.dpadmessenger.backend.smarttxt.SmartTxtTextField.APPLE_ID -> {
                     val v = text.trim()
                     if (v != appleId) autoSignInHeld = false
+                    // Its password comes again after it: wait for that rather
+                    // than sign in with the old one.
+                    if (typeSyncAppleIdDropsPassword(appleId, v, passwordWhole)) {
+                        password = ""
+                        passwordWhole = false
+                    }
                     appleId = v
                     appleIdWhole = true
                 }

@@ -97,6 +97,54 @@ class TypeSyncSignInTest {
         assertTrue("sameAsAppleId = appleId.isNotBlank() && text.trim() == appleId.trim()," in screen)
     }
 
+    // A person sees a typo in the Apple ID box and sends the right Apple ID
+    // from the phone. It used to land in the password box and be signed in as
+    // the password: a failed attempt at Apple (review, 1 Dec 2026).
+    @Test fun `a corrected Apple ID goes to its own box, never into the password`() {
+        // Before the password was sent: the rule that sends the phone's next
+        // text to the password box would otherwise take it.
+        assertEquals(SmartTxtTextField.APPLE_ID, typeSyncBox(
+            appleIdBlank = false, appleIdFromPhone = true, passwordEmpty = true,
+            focused = SmartTxtTextField.APPLE_ID, looksLikeAppleId = true))
+        // After a failed sign-in and "retry", focus sits in the password box.
+        assertEquals(SmartTxtTextField.APPLE_ID, typeSyncBox(
+            appleIdBlank = false, appleIdFromPhone = true, passwordEmpty = false,
+            focused = SmartTxtTextField.PASSWORD, looksLikeAppleId = true))
+        // A password still goes to the password box.
+        assertEquals(SmartTxtTextField.PASSWORD, typeSyncBox(
+            appleIdBlank = false, appleIdFromPhone = true, passwordEmpty = true,
+            focused = SmartTxtTextField.APPLE_ID, looksLikeAppleId = false))
+    }
+
+    @Test fun `email addresses and phone numbers count as Apple IDs, passwords don't`() {
+        for (id in listOf("name@icloud.com", "  first.last+tag@gmail.com ", "Name@Example.co.uk",
+                "+1 (555) 123-4567", "5551234567", "555.123.4567")) {
+            assertTrue("\"$id\" should count as an Apple ID", looksLikeAppleId(id))
+        }
+        for (pw in listOf("Hunter22", "Passw0rd!", "pass word@x.com", "name@localhost", "@icloud.com",
+                "12345", "555-1234", "Abc 555 123 4567", "")) {
+            assertFalse("\"$pw\" should not count as an Apple ID", looksLikeAppleId(pw))
+        }
+    }
+
+    @Test fun `a corrected Apple ID empties a password the phone sent, so it isn't signed in with the old one`() {
+        assertTrue(typeSyncAppleIdDropsPassword("nmae@icloud.com", "name@icloud.com", passwordFromPhone = true))
+        assertFalse("the same Apple ID again keeps the password",
+            typeSyncAppleIdDropsPassword("name@icloud.com", " name@icloud.com ", passwordFromPhone = true))
+        assertFalse("a password typed on the flip stays (it never signs in by itself)",
+            typeSyncAppleIdDropsPassword("nmae@icloud.com", "name@icloud.com", passwordFromPhone = false))
+        assertFalse("the first Apple ID into an empty box empties nothing",
+            typeSyncAppleIdDropsPassword("", "name@icloud.com", passwordFromPhone = true))
+    }
+
+    @Test fun `the form checks a text's shape and drops the old password before it sets the Apple ID`() {
+        assertTrue("the form no longer tells typeSyncBox whether the text looks like an Apple ID",
+            "looksLikeAppleId = looksLikeAppleId(text)," in screen)
+        val drop = "if (typeSyncAppleIdDropsPassword(appleId, v, passwordWhole)) { password = \"\" passwordWhole = false } appleId = v"
+        assertTrue("a corrected Apple ID no longer empties the phone's password, or does it after setting the Apple ID",
+            drop in screen)
+    }
+
     // ---- the bridge's hand-over ----------------------------------------------
 
     @Before fun runHandOverInPlace() {
