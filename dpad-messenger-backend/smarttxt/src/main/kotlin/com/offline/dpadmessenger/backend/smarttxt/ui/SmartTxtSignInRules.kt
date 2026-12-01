@@ -64,6 +64,19 @@ internal fun canSignIn(appleId: String, password: String): Boolean =
  * so a password sent straight after the Apple ID can't land in the Apple ID
  * box, in plain sight; otherwise the box that has focus, or the password box
  * when none has.
+ *
+ * [looksLikeAppleId]: a DIFFERENT Apple ID from the phone — a corrected one —
+ * also goes to the Apple ID box, replacing what is there (1 Dec 2026). Before,
+ * a person who saw a typo in the Apple ID box and sent the right one got it in
+ * the password box, by the rule after this one (or by focus, after "retry"),
+ * and the form signed in by itself with the Apple ID as the password: a failed
+ * attempt at Apple, where too many lock the account. The phone's Type Sync
+ * card sends bare text with no word on which box it is for, so the shape is
+ * all there is to go on ([looksLikeAppleId] says what counts). The cost: a
+ * password that is itself an email address or a phone number would land in
+ * the Apple ID box, in plain sight. Apple's passwords need letters, so a
+ * phone-number password can't exist; an email-address password is possible
+ * but rare enough to take that over a wrong password sent to Apple.
  */
 internal fun typeSyncBox(
     appleIdBlank: Boolean,
@@ -71,11 +84,50 @@ internal fun typeSyncBox(
     passwordEmpty: Boolean,
     focused: com.offline.dpadmessenger.backend.smarttxt.SmartTxtTextField?,
     sameAsAppleId: Boolean = false,
+    looksLikeAppleId: Boolean = false,
 ): com.offline.dpadmessenger.backend.smarttxt.SmartTxtTextField = when {
-    appleIdBlank || sameAsAppleId -> com.offline.dpadmessenger.backend.smarttxt.SmartTxtTextField.APPLE_ID
+    appleIdBlank || sameAsAppleId || looksLikeAppleId -> com.offline.dpadmessenger.backend.smarttxt.SmartTxtTextField.APPLE_ID
     appleIdFromPhone && passwordEmpty -> com.offline.dpadmessenger.backend.smarttxt.SmartTxtTextField.PASSWORD
     else -> focused ?: com.offline.dpadmessenger.backend.smarttxt.SmartTxtTextField.PASSWORD
 }
+
+private val APPLE_ID_EMAIL = Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$")
+private val APPLE_ID_PHONE = Regex("^\\+?[0-9 ().-]+$")
+
+/**
+ * Whether a Type Sync text has the shape of an Apple ID: an email address
+ * (something@domain.tld, no spaces), or a phone number (digits with the usual
+ * + ( ) - . and spaces, at least 10 digits, no letters). Surrounding spaces
+ * are ignored, as the form trims the Apple ID. Shape only: it says nothing
+ * about whether the account exists. See [typeSyncBox] for why the shape is
+ * used and what it costs.
+ */
+internal fun looksLikeAppleId(text: String): Boolean {
+    val t = text.trim()
+    if (APPLE_ID_EMAIL.matches(t)) return true
+    return APPLE_ID_PHONE.matches(t) && t.count { it.isDigit() } >= 10
+}
+
+/**
+ * Whether a different Apple ID from the phone also empties the password box:
+ * only when the box held an Apple ID before ([oldAppleId] not blank), the new
+ * one differs, and the password in the box came from the phone too
+ * ([passwordFromPhone], the form's passwordWhole).
+ *
+ * The phone sends the Apple ID and then the password, so a corrected Apple ID
+ * is followed by the password again. Left in place, the old password would be
+ * signed in with the new Apple ID 0.8 s later, before the phone's password
+ * arrived (the hold after a failure lifts on any change), and the password
+ * that then came would find a sign-in running and be pasted wherever the
+ * cursor was. Emptied, the form moves to the password box and waits for it, as
+ * it does after the first Apple ID. A password typed on the flip's keys stays:
+ * it never signs in by itself, so it can't go out with the wrong Apple ID.
+ */
+internal fun typeSyncAppleIdDropsPassword(
+    oldAppleId: String,
+    newAppleId: String,
+    passwordFromPhone: Boolean,
+): Boolean = oldAppleId.isNotBlank() && newAppleId.trim() != oldAppleId.trim() && passwordFromPhone
 
 /** What setup's form does by itself as the smartphone sends its values. */
 internal enum class AutoSignInAction { NOTHING, FOCUS_PASSWORD, SIGN_IN }
