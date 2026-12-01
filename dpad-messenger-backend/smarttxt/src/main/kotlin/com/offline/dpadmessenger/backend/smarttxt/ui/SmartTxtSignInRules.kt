@@ -53,6 +53,76 @@ internal fun iphoneLoginAction(
 internal fun canSignIn(appleId: String, password: String): Boolean =
     appleId.isNotBlank() && password.isNotEmpty()
 
+/**
+ * Which box a Type Sync text from the phone goes into on setup's form: the
+ * Apple ID box while it is empty, or when the text IS the Apple ID already in
+ * it ([sameAsAppleId] — the phone sending it again, which a person does when
+ * nothing seems to have happened; in the password box it would have been
+ * signed in as the password, review 24 Nov 2026); the password box right
+ * after the phone sent the Apple ID (until a password is in) — by what is
+ * filled rather than by focus, which the form reports 150 ms after it moves,
+ * so a password sent straight after the Apple ID can't land in the Apple ID
+ * box, in plain sight; otherwise the box that has focus, or the password box
+ * when none has.
+ */
+internal fun typeSyncBox(
+    appleIdBlank: Boolean,
+    appleIdFromPhone: Boolean,
+    passwordEmpty: Boolean,
+    focused: com.offline.dpadmessenger.backend.smarttxt.SmartTxtTextField?,
+    sameAsAppleId: Boolean = false,
+): com.offline.dpadmessenger.backend.smarttxt.SmartTxtTextField = when {
+    appleIdBlank || sameAsAppleId -> com.offline.dpadmessenger.backend.smarttxt.SmartTxtTextField.APPLE_ID
+    appleIdFromPhone && passwordEmpty -> com.offline.dpadmessenger.backend.smarttxt.SmartTxtTextField.PASSWORD
+    else -> focused ?: com.offline.dpadmessenger.backend.smarttxt.SmartTxtTextField.PASSWORD
+}
+
+/** What setup's form does by itself as the smartphone sends its values. */
+internal enum class AutoSignInAction { NOTHING, FOCUS_PASSWORD, SIGN_IN }
+
+/**
+ * During setup the form moves to the password box and signs in by itself once
+ * the smartphone has sent both values over Type Sync — the rule this form had
+ * until 18 Nov 2026 (removed in b509829), back on 24 Nov for the phone apps
+ * that still expect it: the live iPhone app's "sync ur messages" page, and the
+ * new one with any launcher it doesn't know as signing in on its own page.
+ *
+ * [heldAfterFailure]: a sign-in with these exact values already failed, or was
+ * backed out of on the 2FA page. Then it does NOT sign in again by itself
+ * until the Apple ID or password changes: before this, "retry" (or Back) on
+ * the error page sent the same wrong password to Apple again 0.8 s later,
+ * every time, which is how an account gets locked (the "password loop",
+ * 2026-11-06), and Back on the 2FA page did the same, with a new 2FA prompt
+ * each time (10 Nov review). OK on the form still signs in on purpose.
+ *
+ * [appleIdWhole] / [passwordWhole]: the box's last change was a value the
+ * smartphone sent over Type Sync, handed to the form by the launcher
+ * (SmartTxtFieldBridge.offerTypeSyncText). Key presses never count. Until 18
+ * Nov this was guessed from the edit (more than one character at once), which
+ * a multi-letter T9 commit could fake — the reason the rule was taken out;
+ * stray keypad presses under the launcher's page sent a junk sign-in to Apple
+ * once (F35, 2026-11-06). A value the new iPhone app's prompt sets
+ * (text_field_value) doesn't count either: that prompt has the person press
+ * "sign in" on the flip.
+ */
+internal fun autoSignInAction(
+    inSetup: Boolean,
+    onForm: Boolean,
+    signingIn: Boolean,
+    showingError: Boolean,
+    heldAfterFailure: Boolean,
+    appleIdBlank: Boolean,
+    passwordEmpty: Boolean,
+    appleIdWhole: Boolean,
+    passwordWhole: Boolean,
+): AutoSignInAction = when {
+    !inSetup || !onForm || signingIn || showingError -> AutoSignInAction.NOTHING
+    appleIdBlank || !appleIdWhole -> AutoSignInAction.NOTHING
+    passwordEmpty -> AutoSignInAction.FOCUS_PASSWORD
+    heldAfterFailure || !passwordWhole -> AutoSignInAction.NOTHING
+    else -> AutoSignInAction.SIGN_IN
+}
+
 /** What Back (the flip's delete key) does on a 2FA code page. */
 internal enum class BackKeyAction { DELETE_DIGIT, LEAVE_PAGE, NOTHING }
 
