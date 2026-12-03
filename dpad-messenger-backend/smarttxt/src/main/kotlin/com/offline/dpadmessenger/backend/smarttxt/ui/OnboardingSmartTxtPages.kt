@@ -216,6 +216,76 @@ private val ObLabelStyle = TextStyle(fontFamily = ObExtraBold, fontWeight = Font
 private val ObSmallStyle = TextStyle(fontFamily = ObMedium, fontWeight = FontWeight.Medium, fontSize = 14.sp, lineHeight = 15.4.sp).designed()
 
 /**
+ * "onboarding (dp) - 6.1" (2904:3334): "logging into iMessage". Built 2 Dec
+ * 2026 at the owner's word ("let us build it, but it should be in sync with
+ * the iOS app"; then "Yes, flip only").
+ *
+ * When it shows, in setup only:
+ *  - while the flip signs in from the form, before any 2-factor code. That is
+ *    where Figma draws it, under the iPhone's "dumb down - 6.5" ("logging in").
+ *    The form with its "signing in…" key showed there until now.
+ *  - after a 2-factor code, while Apple finishes (SignInStep.REGISTERING).
+ *    Figma draws nothing there; the old white "activating smart txt..." page
+ *    showed, the one setup page off the design.
+ *
+ * In sync with the iPhone: the flip sends exactly what it sent before. While
+ * the flip signs in, the v7 iPhone app (the flip signs in itself) stays on
+ * "continue on dumbphone" ("sign in to smart txt on ur dumbphone. this page
+ * moves on by itself when u're done."), which says the same thing. The
+ * iPhone's own 6.5 belongs to the older flow, where the iPhone ran the sign-in,
+ * and showing it here would need a new message and an iOS release; the owner
+ * chose the flip only.
+ *
+ * The frame: no body; the bubble ("ui smrt txt vec 2", 102×96) at (69, 112),
+ * the same picture as frame 6's; the bar at the Smart Txt step's fill (188);
+ * soft-right "skip" alone. The heading takes the kit's 1 px nudge and 228 width
+ * ([ObHeadingBox]).
+ *
+ * "skip" is safe here, unlike on the form, which hides it while signing in
+ * ("leaving mid-request would drop a sign-in that may already be registering
+ * with Apple"). [onSkip] lets the running sign-in end first and only then
+ * leaves the way every setup skip does: a back press, which the launcher turns
+ * into "skip sign in?", whose skip tells the iPhone (it goes to congrats). If
+ * Apple signs the flip in meanwhile, setup carries on signed in instead. See
+ * SmartTxtSetupScreen's skipAfterSignIn. [skipPending] takes the key away once
+ * it is pressed.
+ * Back is swallowed for the same reason: unhandled, it would close Smart Txt
+ * and the sign-in with it.
+ */
+@Composable
+internal fun OnboardingSigningInPage(
+    skipPending: Boolean,
+    onSkip: () -> Unit,
+) {
+    val fr = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        repeat(10) {
+            if (runCatching { fr.requestFocus() }.isSuccess) return@LaunchedEffect
+            delay(16)
+        }
+    }
+    OnboardingPixels {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(ObPage)
+                .focusRequester(fr)
+                .focusable()
+                .onPreviewKeyEvent { it.key == Key.Back },
+        ) {
+            ObProgressBar(Modifier.align(Alignment.TopStart))
+            BasicText("logging into\niMessage", style = ObHeadingStyle, modifier = ObHeadingBox)
+            androidx.compose.foundation.Image(
+                painter = androidx.compose.ui.res.painterResource(com.offline.dpadmessenger.R.drawable.ic_smart_txt_bubble),
+                contentDescription = null,
+                modifier = Modifier.offset(x = 69.dp, y = 112.dp).size(width = 102.dp, height = 96.dp),
+            )
+        }
+    }
+    SoftKeys(right = if (skipPending) null else SoftKey("skip") { onSkip() })
+}
+
+/**
  * "onboarding - 6.2" (2913:3425): "enter ur 2-factor code", six 30×43 sky
  * cells on a 216×59 #0F0F0F plate (radius 12, padding 8, cells 4 px apart,
  * radius 4), the next cell outlined 1 px in sunscreen, soft-right "skip" only.
