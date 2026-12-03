@@ -208,6 +208,32 @@ fun SmartTxtSetupScreen(
     // arrives then must not start a second one.
     var registration by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
+    // "skip" on setup's 6.1 ("logging into iMessage", OnboardingSigningInPage)
+    // pressed while a sign-in runs (2 Dec 2026). Leaving at once would close
+    // Smart Txt and drop a sign-in Apple may be finishing, the reason the form
+    // hides its own skip while signing in. So the press is remembered, the
+    // sign-in is let end, and only then is the skip made, the way every setup
+    // skip is: a back press, which the launcher turns into "skip sign in?". If
+    // Apple asks for a 2-factor code or a security key meanwhile, that is
+    // declined, as backing out of those pages would (the person chose to
+    // skip). If Apple signs the flip in, setup carries on as signed in: Smart
+    // Txt moves to the send-from choice, and this screen, with its pending
+    // skip, goes.
+    var skipAfterSignIn by remember { mutableStateOf(false) }
+    val backDispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current
+        ?.onBackPressedDispatcher
+
+    fun skipFromSigningIn() {
+        if (registration?.isActive == true) {
+            if (!skipAfterSignIn) {
+                android.util.Log.i("SmartTxtSignIn", "skip pressed while signing in — skipping once the sign-in ends")
+                skipAfterSignIn = true
+            }
+        } else {
+            backDispatcher?.onBackPressed()
+        }
+    }
+
     // False when it refused to start (an empty box), so a caller that answers
     // the iPhone can say so.
     fun startRegistration(): Boolean {
@@ -232,30 +258,43 @@ fun SmartTxtSetupScreen(
                 appleId = appleId.trim(),
                 password = password,
                 twoFactorProvider = {
-                    // Login succeeded and Apple wants a code: go STRAIGHT to the 2FA
-                    // page (no REGISTERING page), and suspend until the UI collects
-                    // it. Verify completes it with the code; Back completes it with
-                    // null (cancel).
-                    val deferred = CompletableDeferred<String?>()
-                    pending2fa = deferred
-                    twoFactorCode = ""
-                    signingIn = false
-                    step = SignInStep.TWO_FACTOR
-                    ack(SmartTxtLoginAck.NEEDS_2FA)
-                    deferred.await()
+                    if (skipAfterSignIn) {
+                        // "skip" was pressed on 6.1: decline the code, as backing
+                        // out of the 2FA page would, and skip once this unwinds.
+                        cancelledByUser = true
+                        null
+                    } else {
+                        // Login succeeded and Apple wants a code: go STRAIGHT to the 2FA
+                        // page (no REGISTERING page), and suspend until the UI collects
+                        // it. Verify completes it with the code; Back completes it with
+                        // null (cancel).
+                        val deferred = CompletableDeferred<String?>()
+                        pending2fa = deferred
+                        twoFactorCode = ""
+                        signingIn = false
+                        step = SignInStep.TWO_FACTOR
+                        ack(SmartTxtLoginAck.NEEDS_2FA)
+                        deferred.await()
+                    }
                 },
                 fsaProvider = { challenge ->
-                    // Apple wants a security-key verification, answered on the paired
-                    // companion phone. Show the FSA screen (which relays the challenge
-                    // over typesync) and suspend until the companion's assertion is
-                    // delivered (launcher → SmartTxtFsaBridge), or the user backs out.
-                    pendingFsa = challenge
-                    signingIn = false
-                    step = SignInStep.FSA
-                    val response =
-                        com.offline.dpadmessenger.backend.smarttxt.SmartTxtFsaBridge.awaitResponse()
-                    if (response != null) step = SignInStep.REGISTERING
-                    response
+                    if (skipAfterSignIn) {
+                        // As for the 2FA code above: skip declines the key.
+                        cancelledByUser = true
+                        null
+                    } else {
+                        // Apple wants a security-key verification, answered on the paired
+                        // companion phone. Show the FSA screen (which relays the challenge
+                        // over typesync) and suspend until the companion's assertion is
+                        // delivered (launcher → SmartTxtFsaBridge), or the user backs out.
+                        pendingFsa = challenge
+                        signingIn = false
+                        step = SignInStep.FSA
+                        val response =
+                            com.offline.dpadmessenger.backend.smarttxt.SmartTxtFsaBridge.awaitResponse()
+                        if (response != null) step = SignInStep.REGISTERING
+                        response
+                    }
                 },
             )
             pending2fa = null
@@ -292,6 +331,18 @@ fun SmartTxtSetupScreen(
                     // The gate flips to chat on REGISTERED; show a transient
                     // confirmation until it does.
                     step = SignInStep.SUCCESS
+                }
+            }
+            // A skip pressed on 6.1 while this ran (skipFromSigningIn): make it
+            // now that the sign-in is over. Not after a success: the flip is
+            // signed in and Smart Txt has moved on to the send-from choice.
+            if (skipAfterSignIn) {
+                skipAfterSignIn = false
+                if (result is RegistrationResult.Failure) {
+                    android.util.Log.i("SmartTxtSignIn", "sign-in ended (${result.message}) — making the skip pressed on 6.1")
+                    kotlinx.coroutines.withContext(Dispatchers.Main) { backDispatcher?.onBackPressed() }
+                } else {
+                    android.util.Log.i("SmartTxtSignIn", "sign-in succeeded after skip was pressed — carrying on signed in")
                 }
             }
         }
@@ -527,6 +578,14 @@ fun SmartTxtSetupScreen(
                     message = error.orEmpty(),
                     onRetry = { error = null },
                 )
+            } else if (inOnboarding && signingIn) {
+                // Setup, signing in: Figma's 6.1, "logging into iMessage", in
+                // place of the form with its "signing in…" key (2 Dec 2026). The
+                // sign-in runs in this screen's scope, not the form's, so taking
+                // the form away doesn't touch it; the form's leaving sends the
+                // phone "text_field_none", as the sign-in starting did before.
+                // Outside setup the form keeps its key. See OnboardingSigningInPage.
+                OnboardingSigningInPage(skipPending = skipAfterSignIn, onSkip = { skipFromSigningIn() })
             } else {
                 // Coming back to a filled-in form (retry after a failed sign-in,
                 // or backing out of the 2FA / security-key page), the password
@@ -711,7 +770,14 @@ fun SmartTxtSetupScreen(
 
             // Figma "onboarding - 19" (node 50:26265): "activating smart txt..."
             // over two hand-drawn speech bubbles. See RegisteringPage.
-            SignInStep.REGISTERING -> RegisteringPage()
+            // After a 2-factor code (or a security key) while Apple finishes:
+            // 6.1 in setup, in place of the old white "activating smart txt..."
+            // page (2 Dec 2026); that page stays outside setup.
+            SignInStep.REGISTERING -> if (inOnboarding) {
+                OnboardingSigningInPage(skipPending = skipAfterSignIn, onSkip = { skipFromSigningIn() })
+            } else {
+                RegisteringPage()
+            }
 
             SignInStep.SUCCESS -> {
                 Column(
