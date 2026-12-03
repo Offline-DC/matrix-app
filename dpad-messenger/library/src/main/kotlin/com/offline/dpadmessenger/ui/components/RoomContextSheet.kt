@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -30,8 +31,10 @@ import com.offline.dpadmessenger.focus.dpadRow
 
 /**
  * Bottom sheet shown when the user presses-and-holds a conversation row in the
- * room list. Offers two thread-level actions:
+ * room list. Offers thread-level actions:
  *  - Mute / Unmute (suppress notifications for the conversation)
+ *  - Block / Unblock (1:1 only, when the repo keeps a blocklist — see
+ *    [com.offline.dpadmessenger.data.BlockActions])
  *  - Delete conversation (remove it from the list + drop its messages)
  *
  * The first action auto-focuses on open so DPAD users land somewhere actionable.
@@ -46,6 +49,10 @@ fun RoomContextSheet(
     onToggleMute: () -> Unit,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
+    /** Whether the conversation's other person is blocked; null hides the row
+     *  (a group, or a repository without a blocklist). */
+    isBlocked: Boolean? = null,
+    onToggleBlock: () -> Unit = {},
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val firstActionFocus = remember { FocusRequester() }
@@ -88,6 +95,14 @@ fun RoomContextSheet(
                 focusRequester = firstActionFocus,
                 onClick = { onToggleMute(); onDismiss() },
             )
+            if (isBlocked != null) {
+                RoomActionRow(
+                    icon = Icons.Filled.Block,
+                    label = if (isBlocked) "Unblock" else "Block",
+                    destructive = !isBlocked,
+                    onClick = { onToggleBlock(); onDismiss() },
+                )
+            }
             RoomActionRow(
                 icon = Icons.Filled.Delete,
                 label = "Delete conversation",

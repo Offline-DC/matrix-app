@@ -365,6 +365,8 @@ fun ChatScreen(
     }
 
     val sel = selected
+    // Read so the sheet's Block/Unblock label follows the blocklist.
+    val blockedUsers by viewModel.blockedUsers.collectAsState()
     if (sel != null) {
         MessageContextSheet(
             message = sel,
@@ -390,6 +392,10 @@ fun ChatScreen(
             onRelink = onRelink,
             onDismiss = viewModel::closeMessageSheet,
             senderNameFor = viewModel::senderName,
+            senderBlocked = blockedUsers.let { viewModel.senderBlockState(sel) },
+            onToggleBlockSender = {
+                viewModel.senderBlockState(sel)?.let { viewModel.setSenderBlocked(sel.senderId, !it) }
+            },
         )
     }
 

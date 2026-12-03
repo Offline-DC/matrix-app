@@ -39,6 +39,13 @@ pub struct GroupMeta {
     /// every pre-existing group is iMessage.
     #[serde(default)]
     pub is_sms: Option<bool>,
+    /// Send time (ms) of the newest explicit rename (`Message::RenameMessage`) applied
+    /// to [cv_name], so a stale rename can't win over a newer one. Apple re-sends its
+    /// stored backlog on every APS connect, and the replay guard that drops already-seen
+    /// messages is in-memory only, so after a relaunch an old rename comes down again —
+    /// without this it would put back a name the group has since moved on from.
+    #[serde(default)]
+    pub name_changed_ms: Option<u64>,
 }
 
 /// Does a reply into this group have to go out as MMS/SMS? Only a conversation OBSERVED
@@ -206,7 +213,34 @@ pub fn updated_meta(prev: Option<&GroupMeta>, members: &[String], cv_name: &Opti
         // message's own type, which this function does not see. `lib.rs`'s
         // `remember_group_service` is the only writer.
         is_sms: prev.and_then(|e| e.is_sms),
+        name_changed_ms: prev.and_then(|e| e.name_changed_ms),
     }
+}
+
+/// The new GroupMeta after an explicit rename (pure core of `lib.rs`'s rename arm), or
+/// `None` when the rename is older than one already applied and must be ignored.
+///
+/// Unlike [updated_meta] this CAN clear the name: an empty `new_name` is how iMessage
+/// says "Remove Name", and the group goes back to being titled by its members.
+/// `sent_ms` of 0 (no timestamp) is always applied but never recorded as the high-water
+/// mark, so it can't shadow a real one.
+pub fn renamed_meta(
+    prev: Option<&GroupMeta>,
+    members: &[String],
+    new_name: &str,
+    sent_ms: u64,
+) -> Option<GroupMeta> {
+    let last = prev.and_then(|e| e.name_changed_ms).unwrap_or(0);
+    if sent_ms > 0 && sent_ms < last {
+        return None;
+    }
+    let mut meta = updated_meta(prev, members, &None);
+    let name = new_name.trim();
+    meta.cv_name = if name.is_empty() { None } else { Some(name.to_string()) };
+    if sent_ms > 0 {
+        meta.name_changed_ms = Some(sent_ms);
+    }
+    Some(meta)
 }
 
 /// What to put in an outbound ConversationData for a GROUP `chat` (pure core of
@@ -420,6 +454,29 @@ mod tests {
         // A genuine rename is adopted.
         let m4 = updated_meta(Some(&m3), &sibs(), &Some("the crew 2".into()));
         assert_eq!(m4.cv_name.as_deref(), Some("the crew 2"));
+    }
+
+    #[test]
+    fn rename_replaces_and_clears_the_name() {
+        let named = updated_meta(None, &sibs(), &Some("the crew".into()));
+        let renamed = renamed_meta(Some(&named), &sibs(), "  new crew ", 1_000).unwrap();
+        assert_eq!(renamed.cv_name.as_deref(), Some("new crew"));
+        assert_eq!(renamed.name_changed_ms, Some(1_000));
+        assert_eq!(renamed.participants.len(), 5);
+        // "Remove Name" arrives as an empty new name and must actually clear it,
+        // which updated_meta alone refuses to do.
+        let cleared = renamed_meta(Some(&renamed), &[], "", 2_000).unwrap();
+        assert_eq!(cleared.cv_name, None);
+        assert_eq!(cleared.participants.len(), 5);
+    }
+
+    #[test]
+    fn a_replayed_older_rename_is_ignored() {
+        let newer = renamed_meta(None, &sibs(), "newest", 5_000).unwrap();
+        assert!(renamed_meta(Some(&newer), &sibs(), "older", 4_000).is_none());
+        // A later message's ordinary meta refresh keeps the high-water mark.
+        let refreshed = updated_meta(Some(&newer), &sibs(), &Some("newest".into()));
+        assert_eq!(refreshed.name_changed_ms, Some(5_000));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 package com.offline.dpadmessenger.backend.smarttxt
 
+import com.offline.dpadmessenger.data.LocalBlocklist
+import com.offline.dpadmessenger.data.BlockActions
 import android.content.Context
 import com.offline.dpadmessenger.backend.core.MediaCache
 import com.offline.dpadmessenger.backend.smarttxt.transport.ChatGuid
@@ -89,13 +91,17 @@ internal class SmartTxtMessageRepository(
     context: Context,
 ) : MessageRepository, InitialSyncAware, SyncActivityAware, ConversationStarter, GroupConversationStarter,
     ContactsSource, MediaDownloader, AttachmentSender, RetentionSettings, ReadReceiptSettings,
-    ThreadActions, SmsThreadInfo, AttachmentResendCapable {
+    ThreadActions, SmsThreadInfo, AttachmentResendCapable, BlockActions {
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val notifier = SmartTxtNotifier(appContext)
     private val cache = SmartTxtStore(appContext)
     private val prefs = appContext.getSharedPreferences("smarttxt_settings", Context.MODE_PRIVATE)
+
+    // Local blocklist, keyed by canonical handle so "+1 555…", "555…" and
+    // "tel:+1555…" are one person — the same key the threads use.
+    private val blocklist = LocalBlocklist(appContext, "smarttxt") { Handles.canon(it) }
 
     override val currentUser: User = User(id = ME, displayName = "You", avatarColor = "#0A84FF")
 
@@ -545,13 +551,14 @@ internal class SmartTxtMessageRepository(
     private suspend fun handleEvent(e: TransportEvent) {
         when (e) {
             is TransportEvent.ChatsUpdated -> { onChats(e.chats); _initialSyncComplete.value = true }
-            is TransportEvent.MessagesUpdated -> onMessages(e.messages)
+            is TransportEvent.MessagesUpdated -> onMessages(dropBlocked(e.messages))
             is TransportEvent.MessageStatusChanged -> onStatuses(listOf(e))
             is TransportEvent.MessageStatusBatch -> onStatuses(e.items)
-            is TransportEvent.TapbackUpdated -> onTapbacks(listOf(e))
-            is TransportEvent.TapbackBatch -> onTapbacks(e.items)
+            is TransportEvent.TapbackUpdated -> onTapbacks(dropBlockedTapbacks(listOf(e)))
+            is TransportEvent.TapbackBatch -> onTapbacks(dropBlockedTapbacks(e.items))
             is TransportEvent.TypingChanged -> { /* no UI slot yet; ignore */ }
             is TransportEvent.ChatRead -> onChatReadElsewhere(e.chatGuid, e.messageGuid)
+            is TransportEvent.ChatRenamed -> onChatRenamed(e)
             is TransportEvent.SyncActivityChanged -> onSyncActivityChanged(e.active)
             TransportEvent.Connected -> { Log.i(TAG, "session connected"); _authExpired.value = false }
             // A drop mid-drain means no "catch-up finished" is coming; leave the
@@ -1694,6 +1701,72 @@ internal class SmartTxtMessageRepository(
         Log.i(TAG, "read elsewhere → clearing notif/unread for $roomId (via ${if (chatGuid.isNotBlank()) "chatGuid" else "messageGuid=$messageGuid"})")
         notifier.clearConversation(roomId, reason = "read-elsewhere")
         writeLock.withLock { unreadByRoom.value = unreadByRoom.value + (roomId to 0); requestSave() }
+    }
+
+    /**
+     * Retitle a group after a rename. Before this the rename itself was dropped and the
+     * room only picked up the new name when a later message happened to carry it.
+     *
+     * A room we haven't seen yet still records the name in [roomNameById], which the
+     * room-creation path in [onMessages] consults first, so the group's first message
+     * arrives already titled correctly. A blank name (iMessage "Remove Name") falls back
+     * to the member list, the same title an unnamed group gets on creation.
+     */
+    private suspend fun onChatRenamed(e: TransportEvent.ChatRenamed) = writeLock.withLock {
+        val existing = rooms.value.firstOrNull { it.id == e.chatGuid }
+        val newName = e.name.trim().ifBlank {
+            // memberIds are the bare handles (see handleToUserId), so either list works.
+            val members = e.participants.ifEmpty { existing?.memberIds.orEmpty() }
+            members.filter { it.isNotBlank() }
+                .joinToString(", ") { contactName(it) ?: prettyHandle(it) }
+                .ifBlank { "Group" }
+        }
+        Log.i(TAG, "group renamed: ${e.chatGuid} fromMe=${e.isFromMe} known=${existing != null} cleared=${e.name.isBlank()}")
+        roomNameById[e.chatGuid] = newName
+        if (existing != null && existing.name != newName) {
+            rooms.value = rooms.value.map {
+                if (it.id == e.chatGuid) it.copy(name = newName, isGroup = true) else it
+            }
+        }
+        requestSave()
+    }
+
+    // ---- BlockActions ---------------------------------------------------------
+
+    override val blockedUsers: StateFlow<Set<String>> get() = blocklist.blocked
+
+    override fun isBlocked(userId: String): Boolean = blocklist.isBlocked(userId)
+
+    /** A 1:1 guid is "<service>;-;<handle>"; a group ("…;+;…") has no single person. */
+    override fun directCounterpart(roomId: String): String? =
+        if (ChatGuid.isGroup(roomId)) null
+        else ChatGuid.identifier(roomId).takeIf { it.isNotBlank() && it != roomId }
+
+    override suspend fun setBlocked(userId: String, blocked: Boolean) {
+        blocklist.set(userId, blocked)
+        if (blocked) {
+            // Clear anything already posted for their 1:1 thread(s).
+            val key = Handles.canon(userId)
+            rooms.value.filter { !ChatGuid.isGroup(it.id) && Handles.canon(ChatGuid.identifier(it.id)) == key }
+                .forEach { notifier.clearConversation(it.id, reason = "blocked") }
+        }
+        Log.i(TAG, "blocklist: ${if (blocked) "blocked" else "unblocked"} a sender (${blocklist.blocked.value.size} blocked)")
+    }
+
+    /** Drop messages FROM blocked people before anything stores, shows or notifies
+     *  them. My own messages (synced from my other devices) always pass, even into a
+     *  blocked person's thread. Applies in groups too: the blocked member's lines
+     *  vanish, everyone else's stay. */
+    private fun dropBlocked(msgs: List<RelayMessage>): List<RelayMessage> {
+        if (blocklist.blocked.value.isEmpty()) return msgs
+        val kept = msgs.filter { it.isFromMe || !blocklist.isBlocked(it.senderAddress) }
+        if (kept.size != msgs.size) Log.i(TAG, "blocklist: dropped ${msgs.size - kept.size} message(s) from blocked senders")
+        return kept
+    }
+
+    private fun dropBlockedTapbacks(items: List<TransportEvent.TapbackUpdated>): List<TransportEvent.TapbackUpdated> {
+        if (blocklist.blocked.value.isEmpty()) return items
+        return items.filter { it.isFromMe || !blocklist.isBlocked(it.senderAddress) }
     }
 
     override suspend fun simulateIncoming(roomId: String, senderId: String, body: String) {}

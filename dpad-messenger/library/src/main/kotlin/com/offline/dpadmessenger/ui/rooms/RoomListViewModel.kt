@@ -2,6 +2,7 @@ package com.offline.dpadmessenger.ui.rooms
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.offline.dpadmessenger.data.BlockActions
 import com.offline.dpadmessenger.data.InitialSyncAware
 import com.offline.dpadmessenger.data.MessageRepository
 import com.offline.dpadmessenger.data.RoomSummary
@@ -11,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -27,6 +29,10 @@ class RoomListViewModel(
         // expected result if the heap is pinned (watch for back-to-back GCs reporting
         // "0% free" around the same timestamps). Remove all three once diagnosed.
         .onEach { android.util.Log.i("IMsgUiFlow", "UIFLOW vm: rooms=${it.size}") }
+        // A row with a blank id can never be opened (Routes.chatOrNull refuses it,
+        // matrix-app#30), and two of them would collide as LazyColumn keys. Hide
+        // them here so no backend can put a dead row in the list.
+        .map { list -> list.filter { it.room.id.isNotBlank() } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     /**
@@ -89,6 +95,25 @@ class RoomListViewModel(
     /** Mute or unmute a conversation. */
     fun setMuted(roomId: String, muted: Boolean) {
         viewModelScope.launch { repository.setMuted(roomId, muted) }
+    }
+
+    private val blockActions = repository as? BlockActions
+
+    /** Locally blocked people; drives Block/Unblock in the press-and-hold sheet.
+     *  Empty, and never changing, for a repository without a blocklist. */
+    val blockedUsers: StateFlow<Set<String>> =
+        blockActions?.blockedUsers ?: MutableStateFlow(emptySet<String>()).asStateFlow()
+
+    /** Who "Block" on [roomId]'s row would block: the other person in a 1:1. Null
+     *  for a group (block a sender from one of their messages instead) or when the
+     *  repository keeps no blocklist — the sheet then shows no Block row. */
+    fun blockTargetFor(roomId: String): String? = blockActions?.directCounterpart(roomId)
+
+    fun isBlocked(userId: String): Boolean = blockActions?.isBlocked(userId) == true
+
+    fun setBlocked(userId: String, blocked: Boolean) {
+        val actions = blockActions ?: return
+        viewModelScope.launch { actions.setBlocked(userId, blocked) }
     }
 
     /**

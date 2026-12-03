@@ -96,6 +96,8 @@ fun RoomListScreen(
     val isCatchingUp by viewModel.isCatchingUp.collectAsState()
     val lastOpenedRoomId by viewModel.lastOpenedRoomId.collectAsState()
     val mutedRooms by viewModel.mutedRooms.collectAsState()
+    // Read so the sheet's Block/Unblock label follows a change made while it is open.
+    val blockedUsers by viewModel.blockedUsers.collectAsState()
     // Set when the user presses-and-holds a conversation: drives the context
     // sheet (mute / delete). Null = no sheet. Only enabled when the repository
     // supports thread actions.
@@ -324,11 +326,15 @@ fun RoomListScreen(
             contextRoom?.let { cr ->
                 val roomId = cr.room.id
                 val muted = roomId in mutedRooms
+                val blockTarget = remember(roomId) { viewModel.blockTargetFor(roomId) }
+                val blocked = blockTarget != null && blockedUsers.let { viewModel.isBlocked(blockTarget) }
                 com.offline.dpadmessenger.ui.components.RoomContextSheet(
                     roomName = cr.room.name,
                     isMuted = muted,
                     onToggleMute = { viewModel.setMuted(roomId, !muted) },
                     onDelete = { viewModel.deleteRoom(roomId) },
+                    isBlocked = if (blockTarget != null) blocked else null,
+                    onToggleBlock = { blockTarget?.let { viewModel.setBlocked(it, !blocked) } },
                     onDismiss = { contextRoom = null },
                 )
             }

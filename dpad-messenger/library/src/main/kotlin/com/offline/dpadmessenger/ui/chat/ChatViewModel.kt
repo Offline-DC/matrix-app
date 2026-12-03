@@ -1,5 +1,7 @@
 package com.offline.dpadmessenger.ui.chat
 
+import com.offline.dpadmessenger.data.BlockActions
+
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.offline.dpadmessenger.data.Message
@@ -252,6 +254,26 @@ class ChatViewModel(
 
     /** True if this repo's delete is a real "delete for everyone" (drives the
      *  context sheet's Delete action). */
+    private val blockActions = repository as? BlockActions
+
+    /** Locally blocked people (see [BlockActions]); empty without a blocklist. */
+    val blockedUsers: StateFlow<Set<String>> =
+        blockActions?.blockedUsers ?: MutableStateFlow(emptySet<String>()).asStateFlow()
+
+    /** Block state of [message]'s sender for the press-and-hold sheet, or null when
+     *  there's nothing to block: my own message, or no blocklist. */
+    fun senderBlockState(message: Message): Boolean? {
+        val actions = blockActions ?: return null
+        if (message.isOutgoing || message.senderId.isBlank()) return null
+        if (message.senderId == repository.currentUser.id) return null
+        return actions.isBlocked(message.senderId)
+    }
+
+    fun setSenderBlocked(senderId: String, blocked: Boolean) {
+        val actions = blockActions ?: return
+        viewModelScope.launch { actions.setBlocked(senderId, blocked) }
+    }
+
     val canDeleteForEveryone: Boolean =
         repository is com.offline.dpadmessenger.data.RemoteDeleteCapable
 
