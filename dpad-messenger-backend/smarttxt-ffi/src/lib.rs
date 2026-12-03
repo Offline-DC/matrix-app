@@ -196,7 +196,7 @@ use attachment_stash::{
 mod group_identity;
 use group_identity::{
     canon, effective_send_guid, group_sends_sms, is_nanp_e164, members_csv, requalify_national,
-    resolve_group_guid, send_identity, updated_meta, GroupMeta,
+    renamed_meta, resolve_group_guid, send_identity, updated_meta, GroupMeta,
 };
 
 // Send routing + handle reconciliation POLICY. Same reason as the two modules above:
@@ -864,6 +864,72 @@ fn group_chat_guid(gid: &Option<String>, counterparts: &[String], cv_name: &Opti
     let guid = resolve_group_guid(gid.as_deref(), counterparts, &st().group_by_members);
     remember_group_meta(&guid, counterparts, cv_name);
     guid
+}
+
+/// Apply an inbound `Message::RenameMessage`: update the group's stored name (what
+/// outbound sends replay) and tell the app, via a `chat_renamed` event, to retitle the
+/// room. rustpush puts the OLD name in `conversation.cv_name` and the new one in
+/// `new_name`; an empty `new_name` means the name was removed.
+fn handle_group_rename(msg: &MessageInst, new_name: &str, my_handles: &[String], now: u64) {
+    let sender = msg.sender.clone().unwrap_or_default();
+    let my: Vec<String> = my_handles.iter().map(|h| canon(h)).collect();
+    let is_from_me = my.contains(&canon(&sender));
+    let mut counterparts: Vec<String> = msg
+        .conversation
+        .as_ref()
+        .map(|c| c.participants.clone())
+        .unwrap_or_default()
+        .iter()
+        .map(|h| canon(h))
+        .filter(|c| !c.is_empty() && !my.contains(c))
+        .collect();
+    counterparts.sort();
+    counterparts.dedup();
+    let gid = msg.conversation.as_ref().and_then(|c| c.sender_guid.clone());
+    if gid.as_deref().map(str::trim).unwrap_or("").is_empty() && counterparts.is_empty() {
+        log::warn!("recv rename: guid={} has no gid and no members — dropped", msg.id);
+        return;
+    }
+    // Resolve WITHOUT `group_chat_guid`: that would record the stale cv_name this
+    // message carries as the group's current name.
+    let chat_guid = resolve_group_guid(gid.as_deref(), &counterparts, &st().group_by_members);
+    let sent_ms = msg.sent_timestamp;
+    let (dir, snapshot) = {
+        let mut s = st();
+        let Some(meta) = renamed_meta(s.group_meta.get(&chat_guid), &counterparts, new_name, sent_ms)
+        else {
+            log::info!(
+                "recv rename: guid={} chat={chat_guid} ts={sent_ms} older than the last                  applied rename — ignored",
+                msg.id
+            );
+            return;
+        };
+        let key = members_csv(&counterparts);
+        if !key.is_empty() {
+            s.group_by_members.insert(key, chat_guid.clone());
+        }
+        s.group_meta.insert(chat_guid.clone(), meta);
+        (s.files_dir.clone(), s.group_meta.clone())
+    };
+    save_group_meta(&dir, &snapshot);
+    log::info!(
+        "recv rename: guid={} chat={chat_guid} from_me={is_from_me} new_name={}",
+        msg.id,
+        if new_name.trim().is_empty() { "<removed>".to_string() } else { rustpush::redact_text(new_name) }
+    );
+    st().queue_event(serde_json::json!({
+        "type": "chat_renamed",
+        "chatGuid": chat_guid,
+        // The rename's own guid: if the inbound cap drops this event, `queue` frees the
+        // guid from the replay guard so Apple's re-delivery can bring it back (an equal
+        // timestamp passes `renamed_meta`'s staleness check).
+        "guid": msg.id.clone(),
+        "name": new_name.trim(),
+        "participants": counterparts,
+        "senderAddress": sender,
+        "isFromMe": is_from_me,
+        "timestampMs": if sent_ms > 0 { sent_ms } else { now },
+    }));
 }
 
 /// The ConversationData for sending into `chat`. For a GROUP it replays the stored gid
@@ -3227,7 +3293,7 @@ fn push_relay_event(mut msg: MessageInst, my_handles: &[String]) {
     // NOTE: rustpush has already DECRYPTED the message to get here — the sent time
     // lives in the encrypted payload, so Apple can't pre-filter by date; this trims
     // everything downstream of the decrypt.
-    if matches!(&msg.message, Message::Message(_) | Message::React(_))
+    if matches!(&msg.message, Message::Message(_) | Message::React(_) | Message::RenameMessage(_))
         && msg.sent_timestamp > 0
         && msg.sent_timestamp + SYNC_WINDOW_MS < now
     {
@@ -3247,7 +3313,9 @@ fn push_relay_event(mut msg: MessageInst, my_handles: &[String]) {
     // `insert` returns false when the guid was already present, so this both tests
     // and records in one lock. A tapback's add and its later removal are separate
     // messages with separate guids, so reactions dedupe correctly too.
-    if matches!(&msg.message, Message::Message(_) | Message::React(_)) && !msg.id.is_empty() {
+    if matches!(&msg.message, Message::Message(_) | Message::React(_) | Message::RenameMessage(_))
+        && !msg.id.is_empty()
+    {
         // Bind first so the AppState guard is released before the block runs — the
         // rest of this function re-locks `st()` freely.
         let already_stored = !st().seen_guids.insert(msg.id.clone());
@@ -3261,6 +3329,15 @@ fn push_relay_event(mut msg: MessageInst, my_handles: &[String]) {
         // site below, because those branches diverge (message / reaction / attachment)
         // and all of them count identically for "is the receive path busy".
         st().ingest.record(inbound::Ingested::Admitted, now);
+    }
+    // A group was renamed (or its name removed), from any member's device or one of
+    // mine. Before this arm existed the rename fell through every branch and was
+    // dropped, so the room kept its old title until someone happened to send a message
+    // carrying the new cv_name — and our own replies kept re-asserting the OLD name,
+    // since conv_data_for replays group_meta's cv_name on every send.
+    if let Message::RenameMessage(rename) = &msg.message {
+        handle_group_rename(&msg, &rename.new_name, my_handles, now);
+        return;
     }
     // A reaction (tapback) from someone — emit a tapback event the repo folds into
     // the target message's reactions.

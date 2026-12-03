@@ -43,6 +43,8 @@ object RelayProtocol {
     const val P_TAPBACK = "tapback"
     /** A chat was read on another of my devices → clear its unread + notification. */
     const val P_CHAT_READ = "chat_read"
+    /** A group was renamed (or its name removed — [name] blank) by any member. */
+    const val P_CHAT_RENAMED = "chat_renamed"
     const val P_TYPING = "typing"
     const val P_CHAT_UPDATED = "chat_updated"
     const val P_AUTH_EXPIRED = "auth_expired"

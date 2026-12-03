@@ -274,6 +274,7 @@ class NativeRustPushTransport(
         val statuses = ArrayList<TransportEvent.MessageStatusChanged>()
         val tapbacks = ArrayList<TransportEvent.TapbackUpdated>()
         val chatReads = ArrayList<TransportEvent.ChatRead>()
+        val renames = ArrayList<TransportEvent.ChatRenamed>()
         for (el in arr) {
             val obj = el.jsonObject
             when (obj["type"]?.jsonPrimitive?.content) {
@@ -330,12 +331,31 @@ class NativeRustPushTransport(
                         chatReads.add(TransportEvent.ChatRead(chatGuid, messageGuid))
                     }
                 }
+                RelayProtocol.P_CHAT_RENAMED -> {
+                    val chatGuid = obj["chatGuid"]?.jsonPrimitive?.content ?: ""
+                    if (chatGuid.isNotBlank()) {
+                        renames.add(
+                            TransportEvent.ChatRenamed(
+                                chatGuid = chatGuid,
+                                name = obj["name"]?.jsonPrimitive?.content.orEmpty(),
+                                participants = obj["participants"]?.jsonArray
+                                    ?.mapNotNull { it.jsonPrimitive.content.takeIf(String::isNotBlank) }
+                                    .orEmpty(),
+                                senderAddress = obj["senderAddress"]?.jsonPrimitive?.content.orEmpty(),
+                                isFromMe = obj["isFromMe"]?.jsonPrimitive?.content == "true",
+                            ),
+                        )
+                    }
+                }
             }
         }
         // Messages first (statuses/tapbacks may reference a message in this batch).
         if (messages.isNotEmpty()) _events.emit(TransportEvent.MessagesUpdated(messages))
         if (statuses.isNotEmpty()) _events.emit(TransportEvent.MessageStatusBatch(statuses))
         if (tapbacks.isNotEmpty()) _events.emit(TransportEvent.TapbackBatch(tapbacks))
+        // After messages, so a rename that follows a group's first-ever message in the
+        // same batch finds the room it renames. In arrival order: the last one wins.
+        for (rename in renames) _events.emit(rename)
         // Read-elsewhere last, so a chat that got a new message AND a read in the same
         // batch ends cleared (read wins) rather than re-notified.
         for (read in chatReads) _events.emit(read)

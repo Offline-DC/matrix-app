@@ -2,6 +2,7 @@ package com.offline.dpadmessenger.ui.rooms
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.offline.dpadmessenger.data.BlockActions
 import com.offline.dpadmessenger.data.InitialSyncAware
 import com.offline.dpadmessenger.data.MessageRepository
 import com.offline.dpadmessenger.data.RoomSummary
@@ -94,6 +95,25 @@ class RoomListViewModel(
     /** Mute or unmute a conversation. */
     fun setMuted(roomId: String, muted: Boolean) {
         viewModelScope.launch { repository.setMuted(roomId, muted) }
+    }
+
+    private val blockActions = repository as? BlockActions
+
+    /** Locally blocked people; drives Block/Unblock in the press-and-hold sheet.
+     *  Empty, and never changing, for a repository without a blocklist. */
+    val blockedUsers: StateFlow<Set<String>> =
+        blockActions?.blockedUsers ?: MutableStateFlow(emptySet<String>()).asStateFlow()
+
+    /** Who "Block" on [roomId]'s row would block: the other person in a 1:1. Null
+     *  for a group (block a sender from one of their messages instead) or when the
+     *  repository keeps no blocklist — the sheet then shows no Block row. */
+    fun blockTargetFor(roomId: String): String? = blockActions?.directCounterpart(roomId)
+
+    fun isBlocked(userId: String): Boolean = blockActions?.isBlocked(userId) == true
+
+    fun setBlocked(userId: String, blocked: Boolean) {
+        val actions = blockActions ?: return
+        viewModelScope.launch { actions.setBlocked(userId, blocked) }
     }
 
     /**

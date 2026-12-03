@@ -105,7 +105,14 @@ class SignalMessageRepository(
      *  Null in mock/unit-test paths (unknown numbers then can't be started). */
     private val discovery: SignalContactDiscovery? = null,
 ) : MessageRepository, MediaDownloader, AttachmentSender, ConversationStarter, ContactsSource,
-    RetentionSettings, ThreadActions, com.offline.dpadmessenger.data.RemoteDeleteCapable {
+    RetentionSettings, ThreadActions, com.offline.dpadmessenger.data.RemoteDeleteCapable,
+    com.offline.dpadmessenger.data.BlockActions {
+
+    // Local blocklist of service ids (ACI/PNI) and E.164 numbers. Null only in
+    // mock/unit-test paths with no context, where nothing is ever blocked.
+    private val blocklist = appContext?.let {
+        com.offline.dpadmessenger.data.LocalBlocklist(it, "signal") { id -> id.trim().lowercase() }
+    }
 
     /** masterKey per group room id — learned from inbound group messages,
      *  required to send (the room id only carries the public group id). */
@@ -917,6 +924,38 @@ class SignalMessageRepository(
     }
 
     /** Keep a leading '+' (E.164) and strip everything except digits. */
+    // ---- BlockActions ---------------------------------------------------------
+
+    private val noBlocks = kotlinx.coroutines.flow.MutableStateFlow(emptySet<String>())
+
+    override val blockedUsers: kotlinx.coroutines.flow.StateFlow<Set<String>>
+        get() = blocklist?.blocked ?: noBlocks
+
+    override fun isBlocked(userId: String): Boolean = isBlockedSender(userId, null)
+
+    /** A Signal 1:1 room is "sig:dm:<serviceId>". */
+    override fun directCounterpart(roomId: String): String? =
+        roomId.takeIf { it.startsWith("sig:dm:") }?.removePrefix("sig:dm:")?.takeIf { it.isNotBlank() }
+
+    /** Blocking a service id also blocks every number we've seen map to it, so the
+     *  same person still matches after an ACI/PNI switch on their side. */
+    override suspend fun setBlocked(userId: String, blocked: Boolean) {
+        val list = blocklist ?: return
+        list.set(userId, blocked)
+        numberToServiceId.filterValues { it == userId }.keys.forEach { list.set(it, blocked) }
+        if (blocked) notifier?.clearConversation("sig:dm:$userId", reason = "blocked")
+        android.util.Log.i("SignalRepo", "blocklist: ${if (blocked) "blocked" else "unblocked"} a sender (${list.blocked.value.size} entries)")
+    }
+
+    private fun isBlockedSender(serviceId: String, e164: String?): Boolean {
+        val list = blocklist ?: return false
+        if (list.blocked.value.isEmpty()) return false
+        if (list.isBlocked(serviceId)) return true
+        if (!e164.isNullOrBlank() && list.isBlocked(normalizeNumber(e164))) return true
+        // A number we blocked under, now arriving from a service id it resolves to.
+        return numberToServiceId.any { (num, sid) -> sid == serviceId && list.isBlocked(num) }
+    }
+
     private fun normalizeNumber(raw: String): String {
         val trimmed = raw.trim()
         val digits = trimmed.filter { it.isDigit() }
@@ -1072,6 +1111,11 @@ class SignalMessageRepository(
         expireTimerSeconds: Int = 0,
         expireTimerVersion: Int = 0,
     ) {
+        // Blocked sender: never stored, shown or notified — not even its timer change.
+        if (isBlockedSender(senderServiceId, senderE164)) {
+            android.util.Log.i("SignalRepo", "blocklist: dropped a 1:1 message from a blocked sender")
+            return
+        }
         // Always learn the timer (even for typing/empty events that carry it).
         noteExpireTimer("sig:dm:$senderServiceId", expireTimerSeconds, expireTimerVersion)
 
@@ -1283,6 +1327,7 @@ class SignalMessageRepository(
         emoji: String,
         remove: Boolean,
     ) {
+        if (isBlockedSender(reactorId, null)) return
         val room = canonicalRoomId(roomId)
         val target = findMessageByTimestamp(room, targetTimestamp) ?: return
         val updated = upsertReaction(target.reactions, reactorId, emoji, remove)
@@ -1392,6 +1437,10 @@ class SignalMessageRepository(
         expireTimerVersion: Int = 0,
     ) {
         if (body.isBlank() && attachment == null) return
+        if (isBlockedSender(senderServiceId, senderE164)) {
+            android.util.Log.i("SignalRepo", "blocklist: dropped a group message from a blocked sender")
+            return
+        }
         val g = groups ?: return
         val roomId = g.roomIdForMasterKey(masterKey) ?: return
         groupMasterKeys.putIfAbsent(roomId, masterKey)

@@ -218,6 +218,17 @@ sealed class TransportEvent {
      *  [messageGuid] (the guid of the message read up to) then identifies the room. */
     data class ChatRead(val chatGuid: String, val messageGuid: String = "") : TransportEvent()
 
+    /** A group chat was renamed by a member (or by me on another device). A blank
+     *  [name] means the name was removed and the room goes back to being titled by its
+     *  [participants] (the OTHER parties' addresses). */
+    data class ChatRenamed(
+        val chatGuid: String,
+        val name: String,
+        val participants: List<String> = emptyList(),
+        val senderAddress: String = "",
+        val isFromMe: Boolean = false,
+    ) : TransportEvent()
+
     /** Credentials died and could not be refreshed — re-register needed. */
     /** rustpush's IDS registration state changed. [needsRelogin] marks the one
      *  case rustpush deliberately refuses to retry — an IDS 6005 — which needs a

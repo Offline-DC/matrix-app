@@ -54,11 +54,20 @@ internal class GoogleMessagesMessageRepository(
     private val session: GoogleMessagesSessionClient,
     context: Context,
 ) : MessageRepository, InitialSyncAware, ConversationStarter, GroupConversationStarter,
-    ContactsSource, MediaDownloader, AttachmentSender, com.offline.dpadmessenger.data.ThreadActions {
+    ContactsSource, MediaDownloader, AttachmentSender, com.offline.dpadmessenger.data.ThreadActions,
+    com.offline.dpadmessenger.data.BlockActions {
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val notifier = GoogleMessagesNotifier(context)
+
+    // Local blocklist. A sender is a participantId (what Message.senderId carries),
+    // but the person behind it is their number, so blocking stores BOTH: the id
+    // matches before the conversation list has loaded, the number keeps matching
+    // if the paired phone ever renumbers its participants.
+    private val blocklist = com.offline.dpadmessenger.data.LocalBlocklist(appContext, "gmessages") { it.trim().lowercase() }
+    /** participantId → canonical number/email, learned from the conversation list. */
+    private val addressByParticipant = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     /** Debug Settings row -> "Check pairing now". Asks Google AND the phone, and
      *  returns a one-line summary for the toast. See
@@ -496,6 +505,7 @@ internal class GoogleMessagesMessageRepository(
             }
             for (p in c.participants) {
                 if (!p.isMe && p.participantId.isNotEmpty()) {
+                    canonAddress(p.number)?.let { addressByParticipant[p.participantId] = it }
                     users[p.participantId] = User(
                         id = p.participantId,
                         displayName = participantLabel(p),
@@ -556,6 +566,11 @@ internal class GoogleMessagesMessageRepository(
         // pressed (matrix-app#30).
         for (gm in withUsableIds(msgs) { it.conversationId }) {
             if (gm.isTombstone) continue // join/leave/protocol-switch system rows — skip for now
+            // Blocked sender: never stored, shown or notified. Mine always pass.
+            if (!gm.isOutgoing && isBlocked(gm.participantId)) {
+                Log.i(TAG, "blocklist: dropped a message from a blocked sender in ${gm.conversationId}")
+                continue
+            }
             // SMS reaction-fallback texts ('👍 to "Hi"', 'Liked "Hi"') are
             // redundant — the reaction itself renders as a chip on the target
             // bubble — so don't show (or notify for) them as standalone rows.
@@ -1029,6 +1044,38 @@ internal class GoogleMessagesMessageRepository(
         runCatching { session.requestMessages(roomId, limit) }
             .onFailure { Log.w(TAG, "loadOlder failed", it) }
         return false
+    }
+
+    // ---- BlockActions ---------------------------------------------------------
+
+    override val blockedUsers: StateFlow<Set<String>> get() = blocklist.blocked
+
+    override fun isBlocked(userId: String): Boolean =
+        blocklist.isBlocked(userId) || addressByParticipant[userId]?.let(blocklist::isBlocked) == true
+
+    override fun directCounterpart(roomId: String): String? =
+        rooms.value.firstOrNull { it.id == roomId }
+            ?.takeIf { !it.isGroup }
+            ?.memberIds?.singleOrNull()?.takeIf { it.isNotBlank() }
+
+    override suspend fun setBlocked(userId: String, blocked: Boolean) {
+        blocklist.set(userId, blocked)
+        addressByParticipant[userId]?.let { blocklist.set(it, blocked) }
+        if (blocked) {
+            // Clear anything already posted for their 1:1 thread.
+            rooms.value.filter { !it.isGroup && it.memberIds.singleOrNull() == userId }
+                .forEach { notifier.clearConversation(it.id, reason = "blocked") }
+        }
+        Log.i(TAG, "blocklist: ${if (blocked) "blocked" else "unblocked"} a sender (${blocklist.blocked.value.size} entries)")
+    }
+
+    /** "+<digits>" for a number, lowercase for an email; null when blank. */
+    private fun canonAddress(raw: String): String? {
+        val s = raw.trim()
+        if (s.isEmpty()) return null
+        if (s.contains('@')) return s.lowercase()
+        val digits = s.filter { it.isDigit() }
+        return if (digits.isEmpty()) null else "+$digits"
     }
 
     override suspend fun simulateIncoming(roomId: String, senderId: String, body: String) {}
