@@ -17,7 +17,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Both apps are rustpush, so OpenBubbles' persisted registration maps 1:1 onto
  * ours (confirmed on device 2026-07-08): `hw_info.plist` (push + identity +
  * os_config) and `id.plist` (Vec<IDSUser>). We copy those out of OB's private dir
- * **with root** (this fleet is rooted) and hand them to
+ * **with root** (this fleet is rooted; root comes from the host launcher's root
+ * service via [SmartTxtConfig.rootAccess]) and hand them to
  * [RustPushNative.nativeImportOpenBubbles], which rewrites them as OUR `config.plist`
  * (device identity comes from the `dumb`, persisted separately). The KEYSTORE
  * (`keystore_s.plist`) is deliberately NOT migrated — it's encrypted with OB's
@@ -124,27 +125,21 @@ object OpenBubblesMigrator {
             Log.i(TAG, "available? → false  [OpenBubbles already migrated once — use manual sign-in]")
             return false
         }
-        // ONE root invocation: prove root (`id`) AND probe each candidate file by
-        // READING it (`cat`), NOT by listing the directory. On this fleet the app's
-        // `su` (magisk) context is denied `dir { read }` (readdir) on another app's
-        // data dir — so `ls` returns nothing and every file looks "missing" — while
-        // `dir { search }` + `file read` of a KNOWN path is allowed (proven: `cat
-        // .../files/dumb` works). Probing with `cat` is exactly what `suCopy` does to
-        // copy them, so detection now matches the copy. One su call also avoids a
-        // Magisk grant-persist race.
-        // stdout is discarded (>/dev/null) but stderr is intentionally NOT suppressed:
-        // if a read still fails, the merged output shows WHY — "Permission denied"
-        // (SELinux) vs "No such file" (namespace/path) — right in logcat.
-        val out = suOutput(
-            "id; echo __OBLS__; " +
-            "for f in hw_info.plist dumb id.plist keystore_s.plist; do " +
-            "cat \"$OB_FILES/\$f\" >/dev/null && echo \"HAVE \$f\"; done"
-        )
-        val root = out.contains("uid=0")
-        val have = out.lineSequence()
-            .filter { it.startsWith("HAVE ") }
-            .map { it.removePrefix("HAVE ").trim() }
-            .toSet()
+        // Prove root, then probe each candidate file by READING it (canRead), NOT by
+        // listing the directory. On this fleet Magisk's root context was denied
+        // `dir { read }` (readdir) on another app's data dir — so a listing returned
+        // nothing and every file looked "missing" — while `dir { search }` + `file
+        // read` of a KNOWN path is allowed. Probing with a read is exactly what
+        // [rootCopy] does to copy them, so detection matches the copy. (This used to
+        // be one `su -c 'id; cat …'` to dodge a Magisk grant-persist race; the host's
+        // root service is already granted and connected, so each probe is a cheap
+        // call of its own.)
+        val ra = SmartTxtConfig.rootAccess
+        val root = ra?.available() == true
+        val have = if (ra == null || !root) emptySet() else
+            listOf("hw_info.plist", "dumb", "id.plist", "keystore_s.plist")
+                .filter { ra.canRead("$OB_FILES/$it") }
+                .toSet()
         val hw = "hw_info.plist" in have
         val dumb = "dumb" in have
         val id = "id.plist" in have
@@ -155,7 +150,7 @@ object OpenBubblesMigrator {
         // just can't reuse the login and lands on manual sign-in. The dumb requirement is
         // enforced inside migrate(); id/keystore_s only matter for reusing the login.
         val available = root && (hw || dumb)
-        Log.i(TAG, "available? → $available  [alreadyRegistered=$registered nativeLib=$native root=$root " +
+        Log.i(TAG, "available? → $available  [alreadyRegistered=$registered nativeLib=$native root=$root hostRoot=${ra != null} " +
             "hw_info=$hw dumb=$dumb id=$id keystore_s=$ks]  have=${have.sorted()}")
         return available
     }
@@ -210,7 +205,7 @@ object OpenBubblesMigrator {
      *  2. [available] — a transfer is still possible; [migrate] reads OB's files and retires
      *     it itself, in its own `finally`.
      *
-     * Best-effort and silent: no root (or a `pm` that refuses) just logs and returns false,
+     * Best-effort and silent: no root (or a package manager that refuses) just logs and returns false,
      * and the next launch tries again. Call it off the main thread — [sweepOnLaunch] is
      * `suspend` and hops to IO itself; [sweepOnLaunchAsync] is the fire-and-forget version
      * for non-coroutine hosts.
@@ -249,8 +244,8 @@ object OpenBubblesMigrator {
         //
         // This is stated POSITIVELY, on two local SharedPreferences reads, deliberately —
         // NOT inferred from available() being false. available() also returns false for
-        // environmental reasons (su not granted yet, or the SELinux `cat` probe of OB's
-        // files failing on a device where `pm uninstall` would still succeed), and a
+        // environmental reasons (root not granted / not connected yet, or the read probe
+        // of OB's files failing on a device where an uninstall would still succeed), and a
         // never-migrated user must not lose their login to a flaky root probe.
         val registered = SmartTxtAccountStore(app).isRegistered()
         val migrated = migrationDone(app)
@@ -314,7 +309,7 @@ object OpenBubblesMigrator {
             if (dumbDst.length() > 0L) {
                 Log.i(TAG, "  Smart Txt already has a dumb (${dumbDst.length()}B) — keeping it (not copying OpenBubbles')")
             } else {
-                val ok = suCopy("$OB_FILES/dumb", dumbDst)
+                val ok = rootCopy("$OB_FILES/dumb", dumbDst)
                 Log.i(TAG, "  copied OpenBubbles dumb → ${dumbDst.length()}B ${if (ok && dumbDst.length() > 0) "✓" else "✗"}")
             }
             if (dumbDst.length() == 0L)
@@ -324,7 +319,7 @@ object OpenBubblesMigrator {
             //     the os_config compare consume it. Without it we still have a complete
             //     identity from the dumb — we just can't inherit OpenBubbles' session.
             val haveHwInfo = run {
-                val ok = suCopy("$OB_FILES/hw_info.plist", File(stage, "hw_info.plist"))
+                val ok = rootCopy("$OB_FILES/hw_info.plist", File(stage, "hw_info.plist"))
                 val size = File(stage, "hw_info.plist").length()
                 Log.i(TAG, "  copy hw_info.plist → ${size}B " +
                     if (ok && size > 0) "✓" else "✗ (no login reuse — will route to manual sign-in)")
@@ -356,10 +351,10 @@ object OpenBubblesMigrator {
             //     identity (adi_pb at filesDir/anisette/state.plist), so the reused login keeps
             //     OpenBubbles' send counters and skips anisette re-provisioning. (The PUSH key
             //     = hw_info push and the ID key = id.plist are already carried into config.plist
-            //     by the FFI import.) Copied straight into filesDir via root cat — neither goes
+            //     by the FFI import.) Copied straight into filesDir via a root read — neither goes
             //     through the FFI import, and both loaders fall back gracefully if absent/bad.
             val idCacheDst = File(app.filesDir, "id_cache.plist")
-            if (suCopy("$OB_FILES/id_cache.plist", idCacheDst) && idCacheDst.length() > 0)
+            if (rootCopy("$OB_FILES/id_cache.plist", idCacheDst) && idCacheDst.length() > 0)
                 Log.i(TAG, "  carried counters (id_cache.plist → ${idCacheDst.length()}B) ✓")
             else Log.w(TAG, "  id_cache.plist counters NOT carried — send counters start at 0")
             //     The anisette state is NOT a straight copy: OpenBubbles keeps the
@@ -369,7 +364,7 @@ object OpenBubblesMigrator {
             //     mid/metadata) into filesDir/anisette/state.plist.
             val anisetteDst = File(app.filesDir, "anisette").also { it.mkdirs() }.let { File(it, "state.plist") }
             val obAnisette = File(stage, "ob_anisette_state.plist")
-            if (suCopy("$OB_FILES/anisette_test/state.plist", obAnisette) && obAnisette.length() > 0) {
+            if (rootCopy("$OB_FILES/anisette_test/state.plist", obAnisette) && obAnisette.length() > 0) {
                 val convRaw = RustPushNative.runCatchingNativeConvertAnisette(obAnisette.absolutePath, anisetteDst.absolutePath)
                 Log.i(TAG, "  nativeConvertAnisette → $convRaw")
                 val conv = JSONObject(convRaw)
@@ -408,8 +403,8 @@ object OpenBubblesMigrator {
             //    OpenBubbles is stopped first: ObjectBox is LMDB, and copying a file that
             //    a live writer is committing into can yield a mix of old and new pages.
             runCatching {
-                suOutput("id; am force-stop $OB_PKG")
-                ObHistoryImporter.importInto(app, stage, OB_DATA) { src, dst -> suCopy(src, dst) }
+                SmartTxtConfig.rootAccess?.forceStop(OB_PKG)
+                ObHistoryImporter.importInto(app, stage, OB_DATA) { src, dst -> rootCopy(src, dst) }
             }.onFailure { Log.w(TAG, "  history import threw (migration continues): ${it.message}") }
 
             if (login == null) {
@@ -481,8 +476,8 @@ object OpenBubblesMigrator {
         // 1.15.0 the older XML (its .preferences_pb is a 125-byte stub). Read both.
         val pb = File(stage, "flutter_prefs.pb")
         val xml = File(stage, "flutter_prefs.xml")
-        suCopy("$OB_FILES/datastore/FlutterSharedPreferences.preferences_pb", pb)
-        suCopy("$OB_DATA/shared_prefs/FlutterSharedPreferences.xml", xml)
+        rootCopy("$OB_FILES/datastore/FlutterSharedPreferences.preferences_pb", pb)
+        rootCopy("$OB_DATA/shared_prefs/FlutterSharedPreferences.xml", xml)
         val raw = ObFlutterPrefs.string(pb, KEY_DEFAULT_HANDLE)?.takeIf { it.isNotBlank() }
             ?: ObFlutterPrefs.string(xml, KEY_DEFAULT_HANDLE)?.takeIf { it.isNotBlank() }
         if (raw == null) {
@@ -510,13 +505,13 @@ object OpenBubblesMigrator {
      *  and routes the user to manual sign-in. Does NOT mark the account registered. */
     private fun importLogin(app: Context, stage: File): JSONObject? {
         for (f in LOGIN_FILES) {
-            val ok = suCopy("$OB_FILES/$f", File(stage, f))
+            val ok = rootCopy("$OB_FILES/$f", File(stage, f))
             val size = File(stage, f).length()
             Log.i(TAG, "  copy login $f → ${size}B ${if (ok && size > 0) "✓" else "✗"}")
             if (size == 0L) { Log.w(TAG, "  login source $f missing — routing to manual sign-in"); return null }
         }
         for (f in OPTIONAL) {
-            suCopy("$OB_FILES/$f", File(stage, f))
+            rootCopy("$OB_FILES/$f", File(stage, f))
             val size = File(stage, f).length()
             Log.i(TAG, "  copy optional $f → ${size}B ${if (size > 0) "✓" else "– absent"}")
         }
@@ -556,19 +551,21 @@ object OpenBubblesMigrator {
             "    ${f.name} = ${if (f.isDirectory) "<dir>" else "${f.length()}B"}"
         }?.ifEmpty { "    (empty)" } ?: "    (unreadable)"
 
-    /** Rich diagnostic: `stat` every OpenBubbles source file we might read (one su call),
-     *  so a failed migration shows exactly what was present vs missing. Uses `stat` on
-     *  KNOWN paths — not `ls` — because MagiskSU denies readdir on another app's data dir
-     *  (the same reason [available] probes with `cat`). Best-effort; never throws. */
+    /** Rich diagnostic: the size of every OpenBubbles source file we might read, so a
+     *  failed migration shows exactly what was present vs missing. Asks about KNOWN
+     *  paths — never lists the directory — because MagiskSU denied readdir on another
+     *  app's data dir (the same reason [available] probes with a read). Best-effort;
+     *  never throws. */
     private fun dumpObSources() {
-        val names = "hw_info.plist dumb id.plist keystore_s.plist gsa.plist id_cache.plist anisette_test/state.plist"
+        val names = listOf("hw_info.plist", "dumb", "id.plist", "keystore_s.plist", "gsa.plist", "id_cache.plist", "anisette_test/state.plist")
         val out = runCatching {
-            suOutput(
-                "for f in $names; do s=\$(stat -c %s \"$OB_FILES/\$f\" 2>/dev/null); " +
-                "if [ -n \"\$s\" ]; then echo \"  \$f = \${s}B\"; else echo \"  \$f = MISSING\"; fi; done"
-            )
-        }.getOrElse { "  (su probe failed: ${it.message})" }
-        Log.i(TAG, "OpenBubbles source files ($OB_FILES) — keystore_s.plist is probed for diagnostics only, NOT migrated:\n${out.trimEnd().ifBlank { "  (su probe returned nothing)" }}")
+            val ra = SmartTxtConfig.rootAccess ?: return@runCatching "  (no host root access)"
+            names.joinToString("\n") { f ->
+                val sz = ra.size("$OB_FILES/$f")
+                if (sz >= 0) "  $f = ${sz}B" else "  $f = MISSING"
+            }
+        }.getOrElse { "  (root probe failed: ${it.message})" }
+        Log.i(TAG, "OpenBubbles source files ($OB_FILES) — keystore_s.plist is probed for diagnostics only, NOT migrated:\n${out.trimEnd().ifBlank { "  (root probe returned nothing)" }}")
     }
 
     private fun fail(reason: String, t0: Long): Result {
@@ -578,59 +575,61 @@ object OpenBubblesMigrator {
 
     // ---- root helpers -------------------------------------------------------
 
-    /** Build the `su` argv. We force the GLOBAL mount namespace (`--mount-master`):
-     *  MagiskSU otherwise runs an app's `su -c` inside the APP's own mount namespace,
-     *  where another package's /data/data path frequently does NOT resolve — which is
-     *  exactly why `id` succeeds (root IS granted) yet every `cat`/`ls` of OpenBubbles'
-     *  files fails, while the identical read from an adb root shell (the global
-     *  namespace) works. Callers fall back to a plain `su -c` if a su build rejects it. */
-    private fun suArgv(mountMaster: Boolean, cmd: String): List<String> =
-        if (mountMaster) listOf("su", "--mount-master", "-c", cmd) else listOf("su", "-c", cmd)
-
-    /** Run one root command, combined stdout+stderr ("" on failure). Tries the global
-     *  mount namespace first, then a plain `su -c` if that didn't reach root. (Every
-     *  caller's command begins with `id`, so `uid=0` in the output marks a real root
-     *  execution — used to tell "flag unsupported" from "ran but found nothing".) */
-    private fun suOutput(cmd: String): String {
-        fun once(mm: Boolean): String = runCatching {
-            val p = ProcessBuilder(suArgv(mm, cmd)).redirectErrorStream(true).start()
-            val txt = p.inputStream.bufferedReader().use { it.readText() }
-            val exit = p.waitFor()
-            if (exit != 0) Log.w(TAG, "  su${if (mm) " -M" else ""} exit=$exit for '$cmd' out='${txt.trim().take(200)}'")
-            txt
-        }.getOrElse { Log.w(TAG, "  su threw (no su binary / denied?): ${it.message}"); "" }
-        val master = once(true)
-        if (master.contains("uid=0")) return master
-        val plain = once(false)
-        return if (plain.contains("uid=0")) plain else master.ifBlank { plain }
-    }
-
-    /** Root-`cat` a device-private file into an app-owned file (binary-safe). Tries the
-     *  global mount namespace first, then plain `su`. Success = exit 0 AND non-empty
-     *  (a missing/unreadable source yields exit≠0 and an empty file). */
-    private fun suCopy(src: String, dst: File): Boolean {
-        fun once(mm: Boolean): Boolean = runCatching {
-            val p = ProcessBuilder(suArgv(mm, "cat \"$src\"")).start()
-            dst.outputStream().use { out -> p.inputStream.copyTo(out) }
-            val exit = p.waitFor()
-            if (exit != 0) Log.w(TAG, "  suCopy${if (mm) " -M" else ""} $src exit=$exit")
-            exit == 0 && dst.length() > 0
-        }.getOrElse { Log.w(TAG, "  suCopy $src threw: ${it.message}"); false }
-        return once(true) || once(false)
+    /** Copy a device-private file into an app-owned file (binary-safe): root opens
+     *  [src] (via [SmartTxtConfig.rootAccess]) and WE write [dst], so the copy is owned
+     *  by Smart Txt's uid exactly as the old `su -c cat src > dst` arranged, and its
+     *  size is not bounded by a binder transaction (the ObjectBox store is many MB).
+     *  Success = the source opened AND [dst] is non-empty.
+     *
+     *  One difference from the `cat` version, on purpose: when [src] can't be opened,
+     *  [dst] is left untouched rather than truncated. The old code opened [dst] for
+     *  writing before knowing whether `cat` would succeed, so a missing OpenBubbles
+     *  `id_cache.plist` used to leave an EMPTY one in Smart Txt's filesDir. */
+    private fun rootCopy(src: String, dst: File): Boolean {
+        val ra = SmartTxtConfig.rootAccess ?: run {
+            Log.w(TAG, "  rootCopy $src: no host root access")
+            return false
+        }
+        return runCatching {
+            val input = ra.openRead(src) ?: run {
+                Log.w(TAG, "  rootCopy $src: not readable")
+                return false
+            }
+            input.use { i -> dst.outputStream().use { o -> i.copyTo(o) } }
+            dst.length() > 0
+        }.getOrElse { Log.w(TAG, "  rootCopy $src threw: ${it.message}"); false }
     }
 
     // ---- keystore decrypt (recover OB's real push/IDS keys on-device) -----------
 
-    /** Resolve OpenBubbles' Linux uid — its AndroidKeyStore keys are owned by that uid, so the
-     *  decrypt must run under it. Root-`stat` the package data dir; take the first app uid. */
-    private fun resolveObUid(): Int? {
-        val out = suOutput("id; stat -c %u /data/data/$OB_PKG 2>/dev/null")
-        return out.lineSequence().mapNotNull { it.trim().toIntOrNull() }.firstOrNull { it >= 10000 }
+    /** OpenBubbles' Linux uid — its AndroidKeyStore keys are owned by that uid, so the
+     *  decrypt must run under it. Straight from PackageManager (OB is in the host's
+     *  `<queries>`); MATCH_DISABLED_COMPONENTS so a `disable-user`-ed OB still resolves.
+     *  Only app uids (>= 10000) are accepted, as the old `stat -c %u` parse did. */
+    private fun resolveObUid(app: Context): Int? = try {
+        app.packageManager.getApplicationInfo(OB_PKG, PackageManager.MATCH_DISABLED_COMPONENTS)
+            .uid.takeIf { it >= 10000 }
+    } catch (e: PackageManager.NameNotFoundException) {
+        null
     }
 
-    /** Run a command AS OpenBubbles' uid (so its hardware AndroidKeyStore key is usable). Global
-     *  mount namespace first (matches [suCopy]), then a plain uid drop. The command starts with
-     *  `id`, so `uid=<uid>` in the output confirms the drop actually happened. */
+    /**
+     * ══ THE ONE DELIBERATE `su` IN SMART TXT ══
+     *
+     * Run a command AS OpenBubbles' uid (so its hardware AndroidKeyStore key is usable).
+     * Everything else in this module goes through [SmartTxtConfig.rootAccess]; this cannot.
+     * AndroidKeyStore binds a key to the uid that created it — keystore2 checks the
+     * CALLER's uid on every operation — so the decrypt has to execute as a process whose
+     * uid IS OpenBubbles'. The host's root service runs as uid 0 and has no API that
+     * borrows another app's keystore identity, and copying the key out is impossible
+     * (it never leaves the TEE). Hence a real `su <uid>` exec, kept for users migrating
+     * from OpenBubbles, and only for this one invocation; its staging (placing dec.jar,
+     * creating and collecting the output dir) is done through rootAccess file calls.
+     *
+     * Global mount namespace first (so OB's /data/data path resolves), then a plain uid
+     * drop. The command starts with `id`, so `uid=<uid>` in the output confirms the drop
+     * actually happened.
+     */
     private fun suAsUidOutput(uid: Int, cmd: String): String {
         fun once(argv: List<String>): String = runCatching {
             val p = ProcessBuilder(argv).redirectErrorStream(true).start()
@@ -646,33 +645,53 @@ object OpenBubblesMigrator {
      *  running the bundled `dec.jar` under `app_process` AS OpenBubbles' uid. OB seals its keys
      *  with a hardware AndroidKeyStore AES key created **no-auth-required**, so on this rooted
      *  device its own uid can USE it headlessly to decrypt (the raw key never leaves the TEE).
-     *  Returns true iff `stage/keystore.plist` was produced non-empty. Best-effort; never throws. */
+     *  Returns true iff `stage/keystore.plist` was produced non-empty. Best-effort; never throws.
+     *
+     *  Where the result ends up: the FFI import copies this plaintext keystore into Smart
+     *  Txt's OWN filesDir (`keystore.plist`, launcher uid) and runs rustpush's software
+     *  keystore over it from then on. OpenBubbles' hardware key is used exactly once, here,
+     *  and never again — nothing after the import depends on OB's uid or its TEE key. */
     private fun decryptObKeystore(app: Context, stage: File): Boolean {
-        val uid = resolveObUid() ?: run { Log.w(TAG, "  decrypt: couldn't resolve OpenBubbles uid"); return false }
+        val ra = SmartTxtConfig.rootAccess ?: run { Log.w(TAG, "  decrypt: no host root access"); return false }
+        val uid = resolveObUid(app) ?: run { Log.w(TAG, "  decrypt: couldn't resolve OpenBubbles uid"); return false }
         Log.i(TAG, "  decrypt: OpenBubbles uid=$uid")
         val cacheJar = File(app.cacheDir, "dec.jar")
         runCatching { app.assets.open("dec.jar").use { i -> cacheJar.outputStream().use { i.copyTo(it) } } }
             .getOrElse { Log.w(TAG, "  decrypt: bundled dec.jar missing: ${it.message}"); return false }
         val remoteJar = "/data/local/tmp/smarttxt_dec.jar"
         val remoteOut = "/data/local/tmp/smarttxt_ob_dec"
-        // Place the tool where OB's uid can read it (root; world-readable), and a writable out dir.
-        suOutput("id; rm -rf $remoteOut $remoteJar; cp '${cacheJar.absolutePath}' $remoteJar; " +
-                 "chmod 644 $remoteJar; mkdir -p $remoteOut; chmod 777 $remoteOut; ls -la $remoteJar")
-        val ks = "$OB_FILES/keystore_s.plist"
-        val cmd = "id; CLASSPATH=$remoteJar app_process /system/bin Dec '$ks' '$remoteOut' 'keystore:software:encryptor'"
-        val out = suAsUidOutput(uid, cmd)
-        Log.i(TAG, "  decrypt run (uid=$uid):\n${out.trim().take(2000)}")
-        val ok = suCopy("$remoteOut/keystore.plist", File(stage, "keystore.plist")) &&
-                 File(stage, "keystore.plist").length() > 0
-        // Wipe plaintext keys + the tool off the device.
-        suOutput("rm -rf $remoteOut $remoteJar")
-        cacheJar.delete()
-        return ok
+        try {
+            // Place the tool where OB's uid can read it (root-owned, 0644) and a directory
+            // OB's uid can write into (0777) — the old `rm -rf; cp; chmod 644; mkdir -p;
+            // chmod 777`, as root-service file calls instead of a shell.
+            ra.delete(remoteOut, true)
+            ra.delete(remoteJar, false)
+            val placed = ra.copy(cacheJar.absolutePath, remoteJar, MODE_0644)
+            val outDir = ra.mkdirs(remoteOut, MODE_0777)
+            Log.i(TAG, "  decrypt: staged $remoteJar=${if (placed) "${ra.size(remoteJar)}B" else "FAILED"} " +
+                "outDir=${if (outDir) "ok" else "FAILED"}")
+            if (!placed || !outDir) return false
+            val ks = "$OB_FILES/keystore_s.plist"
+            // The deliberate su exception — see [suAsUidOutput].
+            val cmd = "id; CLASSPATH=$remoteJar app_process /system/bin Dec '$ks' '$remoteOut' 'keystore:software:encryptor'"
+            val out = suAsUidOutput(uid, cmd)
+            Log.i(TAG, "  decrypt run (uid=$uid):\n${out.trim().take(2000)}")
+            return rootCopy("$remoteOut/keystore.plist", File(stage, "keystore.plist")) &&
+                File(stage, "keystore.plist").length() > 0
+        } finally {
+            // Wipe plaintext keys + the tool off the device, on every path.
+            ra.delete(remoteOut, true)
+            ra.delete(remoteJar, false)
+            cacheJar.delete()
+        }
     }
 
+    private const val MODE_0644 = 0b110_100_100
+    private const val MODE_0777 = 0b111_111_111
+
     /** Stop + UNINSTALL OpenBubbles so it can't reconnect the same push identity (which
-     *  would make Apple thrash both). Uninstall, not `pm disable-user`: a disabled OB is
-     *  one `pm enable` — or one factory-reset-adjacent repair flow — away from coming back
+     *  would make Apple thrash both). Uninstall, not disable-user: a disabled OB is
+     *  one re-enable — or one factory-reset-adjacent repair flow — away from coming back
      *  with the identity we just took, and this fleet has no reason to keep it.
      *
      *  IRREVERSIBLE, and it deletes `/data/data/$OB_PKG` — every file [migrate] reads. Only
@@ -680,28 +699,28 @@ object OpenBubblesMigrator {
      *  `finally`). The other caller is [sweepBlocking], which only reaches it once
      *  [available] has confirmed there is nothing left to migrate.
      *
-     *  Returns true iff OpenBubbles is gone afterwards (verified with `pm path`).
+     *  Returns true iff OpenBubbles is gone afterwards (verified by asking the package
+     *  manager, as `pm path` did).
      *
      *  Escalating fallbacks, so we never leave OpenBubbles live: full uninstall (the normal
      *  case — sideloaded APK, so package AND data go), then `--user 0` (removes it for the
      *  device's only user if it turns out to be baked into the system image), then the old
-     *  `disable-user`. Verified with `pm path`, which is silent once the package is gone. */
+     *  `disable-user`. All through [SmartTxtConfig.rootAccess]. */
     private fun retireOpenBubbles(): Boolean {
-        // Chain on `pm path`, not on exit codes: some `pm` builds print
-        // "Failure [DELETE_FAILED_...]" and still exit 0, which would swallow the fallbacks.
-        val out = suOutput(
-            "id; am force-stop $OB_PKG; " +
-            "gone() { ! pm path $OB_PKG 2>/dev/null | grep -q package:; }; " +
-            "pm uninstall $OB_PKG; " +
-            "gone || pm uninstall --user 0 $OB_PKG; " +
-            "gone || pm disable-user --user 0 $OB_PKG; " +
-            // `; true` because `pm path` exits 1 for a package that no longer exists —
-            // i.e. exactly on SUCCESS. Without it every clean uninstall logs a scary
-            // "su -M exit=1" warning from suOutput.
-            "echo __OBPATH__; pm path $OB_PKG; true"
-        )
-        val gone = !out.substringAfter("__OBPATH__", "package:").contains("package:")
-        Log.i(TAG, "  retire OpenBubbles: uninstalled=$gone  out='${out.trim().take(300)}'")
+        val ra = SmartTxtConfig.rootAccess
+        if (ra == null || !ra.available()) {
+            Log.w(TAG, "  retire OpenBubbles: no root available — leaving it for the next launch sweep")
+            return false
+        }
+        ra.forceStop(OB_PKG)
+        // uninstall() is the full uninstall, then the user-0 fallback, verified by asking
+        // whether the package is still installed — not by any status word, since the old
+        // `pm` builds printed "Failure [DELETE_FAILED_...]" and still exited 0.
+        val gone = ra.uninstall(OB_PKG)
+        // Last resort: at least stop it running. Like the old chain, a disabled OB still
+        // counts as NOT gone (it is one enable away from coming back).
+        val disabled = if (gone) false else ra.disable(OB_PKG)
+        Log.i(TAG, "  retire OpenBubbles: uninstalled=$gone" + if (!gone) " disabledFallback=$disabled" else "")
         return gone
     }
 }
