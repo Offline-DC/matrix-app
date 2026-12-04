@@ -63,6 +63,15 @@ rand = { version = "0.8.5", features = ["min_const_gen"] }
 # Keep this in sync with rustpush's Cargo.toml.
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12", "ring"] }
 
+# The SECOND rustls: FaceTime's QUIC relay (vendored quinn) links the vendored
+# rustls at rustpush/third_party/rustls — aliased `rustls_psk` (package "rustls"
+# 0.23.28), exactly as rustpush/Cargo.toml aliases it. It's a distinct crate from
+# the crates.io `rustls` above, with its own process-global CryptoProvider, so
+# nativeInit must call `rustls_psk::crypto::ring::default_provider().install_default()`
+# too. Same path/package/version as rustpush's alias, so cargo unifies it to the
+# one crate instance the relay actually uses. `ring` (not aws-lc-rs) to match.
+rustls_psk = { package = "rustls", path = "../../../rustpush/third_party/rustls/rustls", default-features = false, features = ["logging", "std", "tls12", "ring"] }
+
 # --- OpenBubbles rustpush (ENABLED) ----------------------------------------
 # The phone runs rustpush for activation/APNs/auth/register/send. We use its
 # built-in `RelayConfig` so the device identity AND validation data both come from
