@@ -8,6 +8,7 @@ import com.offline.dpadmessenger.backend.smarttxt.absinthe.AbsintheUnavailableEx
 import com.offline.dpadmessenger.backend.smarttxt.relay.RelayException
 import com.offline.dpadmessenger.backend.smarttxt.relay.ValidationDataRelay
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -196,7 +197,7 @@ class RustPushBridge(
         fsaProvider: (suspend (FsaChallenge) -> FsaResponse?)? = null,
     ): RegistrationResult {
         if (!NATIVE_AVAILABLE) return RegistrationResult.Failure("native library not loaded")
-        return try {
+        return guardSignIn {
             // Fresh sign-in: wipe any stale/migrated login state FIRST so nativeConnect
             // activates a brand-new push key instead of resuming OpenBubbles' dangling
             // keystore refs (which fail APNs connect with KeyNotFound). Device identity is
@@ -280,8 +281,6 @@ class RustPushBridge(
                 }
             }
             parseRegisterResult(appleId, RustPushNative.nativeRegister(appleId))
-        } catch (e: Throwable) {
-            signInFailureFor(e)
         }
     }
 
@@ -425,8 +424,25 @@ class RustPushBridge(
          * same way the security-key back-out already does. We still return a
          * Failure rather than rethrowing so the repository rolls its status back.
          */
+        /**
+         * The try/catch around the whole of [registerWithLogin]: any throw — including the
+         * cancellation of the setup screen's scope while sign-in waits on 2FA or a security
+         * key — becomes the [RegistrationResult.Failure] from [signInFailureFor]. Pulled out
+         * so a JVM test can drive exactly this wrapper with a real cancelled scope; the rest
+         * of [registerWithLogin] needs the native library (Offline-DC/matrix-app#27).
+         * Inline so the body keeps its early `return`s from [registerWithLogin].
+         */
+        internal inline fun guardSignIn(body: () -> RegistrationResult): RegistrationResult =
+            try {
+                body()
+            } catch (e: Throwable) {
+                signInFailureFor(e)
+            }
+
         internal fun signInFailureFor(e: Throwable): RegistrationResult.Failure =
-            if (e is CancellationException) {
+            // A withTimeout firing is also a CancellationException, but it is a real
+            // failure (nothing was left part-way by the user), so it keeps its message.
+            if (e is CancellationException && e !is TimeoutCancellationException) {
                 Log.i(TAG, "sign-in cancelled: ${e.message}")
                 RegistrationResult.Failure(SIGN_IN_CANCELLED, e)
             } else {
