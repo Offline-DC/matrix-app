@@ -72,6 +72,70 @@ class RustPushBridgeLoginErrorTest {
         )
     }
 
+    // matrix-app#42 (Dec 2026 log triage): the FFI prefixes every error from the
+    // verification-code step with `verify_2fa:`, so the generic "2fa" branch used to
+    // swallow all of them. A customer whose Apple Account Apple had LOCKED, and the same
+    // customer a moment earlier with no internet, were both told the code was wrong.
+    // These two strings are copied from that log.
+
+    private val lockedAt2fa =
+        "verify_2fa: This Apple Account has been locked for security reasons. Visit iForgot " +
+            "to reset your account (https://iforgot.apple.com). (-20209)"
+
+    private val dnsAt2fa =
+        "verify_2fa: Request failed error sending request for url " +
+            "(https://gsa.apple.com/grandslam/GsService2/validate): error trying to connect: " +
+            "dns error: failed to lookup address information: No address associated with hostname"
+
+    @Test
+    fun `a locked Apple Account at the code step is not reported as a wrong code`() {
+        val shown = RustPushBridge.humanizeLoginError(lockedAt2fa)
+        assertTrue(shown, !shown.contains("verification code"))
+        assertTrue(shown, shown.contains("locked"))
+        assertTrue(shown, shown.contains("iforgot.apple.com"))
+    }
+
+    @Test
+    fun `a network failure at the code step is not reported as a wrong code`() {
+        assertEquals(
+            "Couldn't connect to Apple's servers. Check your internet connection and try again.",
+            RustPushBridge.humanizeLoginError(dnsAt2fa),
+        )
+    }
+
+    @Test
+    fun `a genuine wrong code from the code step still maps to the code message`() {
+        assertEquals(
+            "That verification code didn't work. Request a new code and try again.",
+            RustPushBridge.humanizeLoginError("verify_2fa: Bad 2fa code"),
+        )
+        // And an unrecognised code-step error still reaches the generic 2fa branch
+        // (this input skips the `bad 2fa code` branch, so it guards the new branches
+        // against being too broad).
+        assertEquals(
+            "That verification code didn't work. Request a new code and try again.",
+            RustPushBridge.humanizeLoginError("verify_2fa: unexpected response from Apple"),
+        )
+    }
+
+    @Test
+    fun `a TLS certificate failure is not reported as no internet`() {
+        // reqwest says "error trying to connect" for TLS failures too; a wrong clock
+        // shows up as an invalid peer certificate and must keep its technical detail.
+        val shown = RustPushBridge.humanizeLoginError(
+            "login_email_pass: error sending request for url (https://gsa.apple.com/): " +
+                "error trying to connect: invalid peer certificate: Expired")
+        assertTrue(shown, !shown.contains("internet connection"))
+        assertTrue(shown, shown.contains("Technical detail"))
+    }
+
+    @Test
+    fun `a wrong Apple password is not mistaken for a locked account`() {
+        val shown = RustPushBridge.humanizeLoginError(
+            "login_email_pass: Enter the correct password for this Apple Account. (-22406)")
+        assertTrue(shown, !shown.contains("iforgot"))
+    }
+
     @Test
     fun `6009 still maps to the registration-paused message and does not say try again`() {
         val shown = RustPushBridge.humanizeLoginError("Registration Error: account temporarily disabled (6009)")
