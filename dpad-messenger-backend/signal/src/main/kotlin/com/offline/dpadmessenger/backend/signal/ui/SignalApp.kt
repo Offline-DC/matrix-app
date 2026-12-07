@@ -151,6 +151,19 @@ fun SignalApp(
     val state by client.state.collectAsState()
 
     LaunchedEffect(state) {
+        // Signal device-link funnel. The QR-scan wait is the step that matters
+        // (people who never scan); Connecting/WaitingForUuid are sub-second.
+        when (val s = state) {
+            is SignalProvisioningResult.WaitingForScan ->
+                com.offline.dpadmessenger.backend.core.analytics.Analytics.track(com.offline.dpadmessenger.backend.core.analytics.Events.SIGN_IN_STEP, mapOf("service" to "signal", "step" to "waiting_for_scan", "attempt" to pairAttempt))
+            is SignalProvisioningResult.Linked ->
+                com.offline.dpadmessenger.backend.core.analytics.Analytics.track(com.offline.dpadmessenger.backend.core.analytics.Events.SIGN_IN_COMPLETED, mapOf("service" to "signal", "attempt" to pairAttempt))
+            is SignalProvisioningResult.Failed -> {
+                com.offline.dpadmessenger.backend.core.analytics.Analytics.track(com.offline.dpadmessenger.backend.core.analytics.Events.SIGN_IN_FAILED, mapOf("service" to "signal", "message" to s.message, "attempt" to pairAttempt))
+                com.offline.dpadmessenger.backend.core.analytics.Analytics.trackError(source = "signal_link", message = s.message)
+            }
+            else -> Unit
+        }
         val linked = state as? SignalProvisioningResult.Linked ?: return@LaunchedEffect
         // Persist the freshly-linked account, then swap to the chat UI.
         store.save(linked.account)
