@@ -240,7 +240,7 @@ fun GoogleMessagesApp(
         // BLOCK there, not a lambda, and quietly types as Unit.
         val reregisterAction: (() -> Unit)? = if (!debugTools) null else {
             {
-                Toast.makeText(context, "Re-registering Google Messages…", Toast.LENGTH_SHORT).show()
+                com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(context, "Re-registering Google Messages…", Toast.LENGTH_SHORT).show()
                 relinkScope.launch {
                     val ok = GoogleMessagesRepository.reauth()
                     val reason = GoogleMessagesRepository.lastAuthFailureReason()
@@ -252,7 +252,7 @@ fun GoogleMessagesApp(
                             "Re-register failed ($reason). Credentials kept — use Re-link " +
                                 "phone if it keeps failing."
                     }
-                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 }
                 Unit // launch() returns a Job; the row wants () -> Unit.
             }
@@ -275,7 +275,7 @@ fun GoogleMessagesApp(
         val forceTokenRefreshAction: (() -> Unit)? = if (!debugTools) null else {
             {
                 GoogleMessagesConfig.tokenRefreshLeadOverrideMs = 23 * 3600_000L
-                Toast.makeText(
+                com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(
                     context,
                     "Armed. Next tick (<=60s) should log 'refreshing now'. Watch GMSession, " +
                         "then text this phone to confirm receive survived.",
@@ -296,7 +296,7 @@ fun GoogleMessagesApp(
         // not a debug copy of them, so what it reports is what the detector would see.
         val checkPairingAction: (() -> Unit)? = if (!debugTools) null else {
             {
-                Toast.makeText(
+                com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(
                     context,
                     "Checking pairing… ~30s (asking Google, then the phone)",
                     Toast.LENGTH_SHORT,
@@ -304,7 +304,7 @@ fun GoogleMessagesApp(
                 relinkScope.launch {
                     val summary = runCatching { GoogleMessagesRepository.checkPairingNow() }
                         .getOrElse { "Check failed: ${it.message ?: it::class.simpleName}" }
-                    Toast.makeText(context, summary, Toast.LENGTH_LONG).show()
+                    com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(context, summary, Toast.LENGTH_LONG).show()
                 }
                 Unit // launch() returns a Job; the row wants () -> Unit.
             }
@@ -447,7 +447,7 @@ fun GoogleMessagesApp(
                 // (and logging) a flip counter it no longer needs.
                 if (!debugTools && TimeFormatDebugUnlockGesture.onToggle(context)) {
                     debugTools = true
-                    Toast.makeText(
+                    com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(
                         context,
                         "Debug tools unlocked. Settings now shows \"Re-register now\" and " +
                             "\"Force token refresh (debug)\" -- the second one forces the " +
