@@ -16,7 +16,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Reply
-import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -85,10 +84,6 @@ fun MessageContextSheet(
     onDismiss: () -> Unit,
     /** Resolve a user id to a display name, for the "who reacted" list. */
     senderNameFor: (String) -> String = { it },
-    /** Whether this incoming message's sender is blocked; null hides the Block row
-     *  (my own message, or a repository without a blocklist). */
-    senderBlocked: Boolean? = null,
-    onToggleBlockSender: () -> Unit = {},
 ) {
     // skipPartiallyExpanded so the sheet opens fully on small screens (e.g.
     // 240x320 TCL Flip 2) where the half-expanded state hides actions below
@@ -208,15 +203,8 @@ fun MessageContextSheet(
                     onClick = { onDelete(); onDismiss() },
                 )
             }
-            if (senderBlocked != null) {
-                val who = senderNameFor(message.senderId)
-                ActionRow(
-                    icon = Icons.Filled.Block,
-                    label = if (senderBlocked) "Unblock $who" else "Block $who",
-                    destructive = !senderBlocked,
-                    onClick = { onToggleBlockSender(); onDismiss() },
-                )
-            }
+            // No Block row: blocking is only on the conversation list (see
+            // ChatViewModel's note where canDeleteForEveryone is defined).
             // Failed send: surface the error here, below the actions, so tapping
             // the message with a red "!" explains what went wrong.
             if (message.status == MessageStatus.FAILED) {
