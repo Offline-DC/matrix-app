@@ -378,16 +378,28 @@ class SignalApi(
      * become the attachment's `cdnKey`, the resumable upload URL, and the
      * headers to replay on the create request. Mirrors mautrix-signal
      * `pkg/signalmeow/web::GetAttachmentUploadForm`.
+     *
+     * [uploadLength] is the exact number of bytes about to be uploaded — the
+     * ENCRYPTED attachment (iv + ciphertext + mac), the same figure
+     * [uploadAttachment] sends as `Upload-Length`. Signal's server now rejects
+     * the request without it: `HTTP 400 {"errors":["query param uploadLength
+     * must be greater than 0"]}` (seen on the owner's Flip, 20 Nov). Every photo,
+     * video and voice memo sent through in-app Signal failed on that, with no
+     * failed bubble, because the upload happens before the bubble is created.
      */
     suspend fun getAttachmentUploadForm(
         login: String,
         password: String,
+        uploadLength: Long,
     ): AttachmentUploadForm = withContext(Dispatchers.IO) {
+        // A zero or negative length is refused by the server with the same 400;
+        // failing here says which side got it wrong.
+        require(uploadLength > 0) { "uploadLength must be > 0, was $uploadLength" }
         val authHeader = "Basic " + Base64.encodeToString(
             "$login:$password".toByteArray(),
             Base64.NO_WRAP,
         )
-        val url = "$baseUrl/v4/attachments/form/upload"
+        val url = "$baseUrl/v4/attachments/form/upload?uploadLength=$uploadLength"
         Log.d(TAG, "GET $url")
         val request = Request.Builder()
             .url(url)
