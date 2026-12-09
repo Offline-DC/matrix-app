@@ -74,6 +74,10 @@ class SignalChatWebSocket(
      *  pre-existing tests/callers can still wire up the socket without the
      *  store; in production this MUST be set. */
     private val protocolStore: AndroidSignalProtocolStore? = null,
+    /** Protocol store for messages addressed to our PNI — its identity is the PNI
+     *  one ([AndroidSignalProtocolStore.forPni]). Null when the account has no
+     *  PNI identity; such messages are then dropped with a log. */
+    private val pniProtocolStore: AndroidSignalProtocolStore? = null,
     /** Handler for SyncMessage.Contacts inbound. Optional only for tests;
      *  in production wire it via the convenience constructor below so
      *  contact names update from the primary's address book. */
@@ -94,6 +98,7 @@ class SignalChatWebSocket(
         repository = repository,
         okHttp = SignalTrust.buildOkHttp(context),
         protocolStore = AndroidSignalProtocolStore(context, account),
+        pniProtocolStore = AndroidSignalProtocolStore.forPni(context, account),
         contactSyncHandler = SignalContactSyncHandler(
             account = account,
             api = SignalApi(SignalTrust.buildOkHttp(context)),
@@ -443,10 +448,21 @@ class SignalChatWebSocket(
 
         if (VERBOSE) Log.d(TAG, "ENVELOPE type=${env.type} from=$sourceServiceId deviceId=${env.sourceDeviceId}")
 
-        val store = protocolStore ?: run {
-            Log.w(TAG, "no protocol store wired — cannot decrypt; dropping")
+        // A message addressed to our PNI was encrypted to our PNI identity and PNI
+        // prekeys, so it must be decrypted by the PNI store; decrypting it with the
+        // ACI identity always fails ("invalid PreKey message: decryption failed").
+        // Sealed-sender envelopes are never PNI-addressed, so the choice only
+        // matters for the unsealed SessionCipher below.
+        val toOurPni = isToOurPni(env)
+        val store = (if (toOurPni) pniProtocolStore else protocolStore) ?: run {
+            Log.w(
+                TAG,
+                if (toOurPni) "message to our PNI but this device has no PNI identity — dropping"
+                else "no protocol store wired — cannot decrypt; dropping",
+            )
             return
         }
+        if (toOurPni) Log.i(TAG, "decrypting with the PNI identity")
 
         val plaintext: ByteArray = try {
             // Sealed-sender envelopes intentionally omit plaintext source

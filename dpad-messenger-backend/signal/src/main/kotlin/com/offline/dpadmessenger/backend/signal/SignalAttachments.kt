@@ -54,7 +54,27 @@ class SignalAttachments(
      * copy in the cache so the sender's own bubble can show it right away.
      * Returns null on any failure (caller marks the send failed).
      */
-    suspend fun upload(contentUri: String): Uploaded? = withContext(Dispatchers.IO) {
+    suspend fun upload(contentUri: String): Uploaded? = prepare(contentUri)?.let { upload(it) }
+
+    /**
+     * The picked file, read and cached locally: everything the sender's own bubble
+     * needs (type, name, [localPath]) before anything has gone over the network.
+     */
+    class Prepared(
+        val plaintext: ByteArray,
+        val contentType: String,
+        val fileName: String?,
+        val localPath: String,
+    )
+
+    /**
+     * First half of [upload]: read [contentUri] and drop a plaintext copy in the
+     * cache. Split out so the repository can show the SENDING bubble before the
+     * upload, the way a text send shows its bubble before the network — and so a
+     * failed upload leaves a FAILED bubble behind instead of nothing at all.
+     * Returns null when the file can't be read.
+     */
+    suspend fun prepare(contentUri: String): Prepared? = withContext(Dispatchers.IO) {
         try {
             val uri = Uri.parse(contentUri)
             val resolver = appContext.contentResolver
@@ -75,11 +95,29 @@ class SignalAttachments(
             // Cache a plaintext copy for the local bubble.
             val localFile = File(mediaDir(), "out-${System.currentTimeMillis()}-${fileName ?: "media"}")
             localFile.writeBytes(plaintext)
+            Prepared(plaintext, contentType, fileName, localFile.absolutePath)
+        } catch (t: Throwable) {
+            Log.w(TAG, "attachment read failed", t)
+            null
+        }
+    }
 
+    /**
+     * Second half of [upload]: encrypt [prepared] under a fresh key and upload it
+     * to the CDN. Returns null on any failure.
+     */
+    suspend fun upload(prepared: Prepared): Uploaded? = withContext(Dispatchers.IO) {
+        try {
+            val plaintext = prepared.plaintext
+            val contentType = prepared.contentType
+            val fileName = prepared.fileName
             val key = ByteArray(64).also { SecureRandom().nextBytes(it) }
             val encrypted = SignalAttachmentCrypto.encrypt(plaintext, key)
 
-            val form = api.getAttachmentUploadForm(login, password)
+            // The server needs the size of what will actually be uploaded — the
+            // encrypted bytes, the same length uploadAttachment declares as
+            // Upload-Length — or it refuses the upload form (HTTP 400).
+            val form = api.getAttachmentUploadForm(login, password, uploadLength = encrypted.data.size.toLong())
             api.uploadAttachment(form, encrypted.data)
 
             Log.d(TAG, "uploaded ${plaintext.size}b as cdn${form.cdn} key=${form.key.take(12)}…")
@@ -91,7 +129,7 @@ class SignalAttachments(
                 size = plaintext.size,
                 contentType = contentType,
                 fileName = fileName,
-                localPath = localFile.absolutePath,
+                localPath = prepared.localPath,
             )
         } catch (t: Throwable) {
             Log.w(TAG, "attachment upload failed", t)
