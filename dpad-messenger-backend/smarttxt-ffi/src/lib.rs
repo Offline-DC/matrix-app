@@ -258,6 +258,10 @@ use send_policy::{
 #[derive(Default)]
 struct AppState {
     files_dir: String,
+    /// This registration's [`forwarding_identity_key`]: the device identity + Apple
+    /// account that Text Message Forwarding is switched on for. Set when the client is
+    /// built; read by every writer of `sms_active` so the persistent record follows.
+    forwarding_key: Option<String>,
     apple_id: String,
     pw_hash: Vec<u8>,
     /// Set when the current 2FA challenge is SMS (needs the body echoed back).
@@ -2476,6 +2480,8 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
         return out(&mut env, err_json("not logged in — call nativeAuthenticate first"));
     };
     log::info!("nativeRegister: begin (IDS auth + activation; validation data comes from the NAC server)");
+    // Kept for the forwarding record below (`forwarding_identity_key`).
+    let os_for_forwarding = os_config.clone();
     // Kept for the save below: `connection` moves into the registration future.
     let reg_connection = connection.clone();
 
@@ -2594,7 +2600,25 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
             if dropped > 0 {
                 log::info!("nativeRegister: new registration — dropped {dropped} queued sms_activation from the previous one");
             }
-            s.queue_event(serde_json::json!({ "type": "sms_activation", "enabled": false }));
+            // ...unless the iPhone already switched forwarding on for THIS device identity
+            // and Apple account. It announces EnableSmsActivation only the first time it
+            // sees the identity (owner, 10 Dec 2026), so a later setup on the same flip and
+            // account never hears it again and the iPhone sat on "allow message
+            // forwarding". The persistent record (`sms_forwarding_identities.json`, which
+            // neither this nor nativeLogout deletes) answers for it: forwarding starts on
+            // and is announced, so Kotlin re-sends `sms_forwarding_on` and setup moves on.
+            // The iPhone's EnableSmsActivation(false) still turns it off, record included.
+            let known_on = forwarding_identity_key(&os_for_forwarding, &users)
+                .is_some_and(|k| load_forwarding_known(&dir).contains(&k));
+            if known_on {
+                SMS_ACTIVE.store(true, Ordering::SeqCst);
+                save_sms_active(&dir, true);
+                log::info!(
+                    "SMS_FORWARDING: on for this device identity from an earlier registration \
+                     (Apple announces it only once) — telling the iPhone again"
+                );
+            }
+            s.queue_event(serde_json::json!({ "type": "sms_activation", "enabled": known_on }));
             // Persisted for warm-start resume under the same lock and sign-out check:
             // nativeLogout deletes config.plist under this lock, so a Log out can't
             // land in between and leave this abandoned registration on disk for the
@@ -2622,6 +2646,18 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
         }
     });
     log::info!("REGISTERED with iMessage ✅ handles={:?}", log_handles(&handles));
+    // Tell the paired iPhone this device has Messages in iCloud. If Text Message
+    // Forwarding is already on for this device, the iPhone answers with
+    // EnableSmsActivation(true) — setup waits a few seconds for that and skips its
+    // "turn on forwarding" page when it comes. Spawned so the login returns now.
+    // Cloned into a local first: in `if let … = st()…` the state lock would be held for
+    // the whole block.
+    let client = st().client.clone();
+    if let Some(c) = client {
+        rt().spawn(async move {
+            send_enable_messages_in_icloud(&c, "after login").await;
+        });
+    }
     out(&mut env, serde_json::json!({ "handles": handles }).to_string())
 }
 
@@ -3085,6 +3121,8 @@ async fn build_client_and_receive(
     };
     let os_config = os_config.ok_or("no os_config")?;
     let connection = connection.ok_or("no connection")?;
+    // Before `users` moves into the client: see `forwarding_identity_key`.
+    let forwarding_key = forwarding_identity_key(&os_config, &users);
 
     // Same list as nativeRegister: IdentityResource stores this slice and reuses it
     // for every automatic re-registration, so a mismatch here would quietly undo the
@@ -3113,6 +3151,7 @@ async fn build_client_and_receive(
         let mut s = st();
         not_signed_out_since(my_signout_gen)?;
         s.client = Some(client.clone());
+        s.forwarding_key = forwarding_key;
     }
     let _ = reconcile_handles(&client).await;
     // Restore whether SMS forwarding was previously enabled by the iPhone, and say so
@@ -3131,6 +3170,12 @@ async fn build_client_and_receive(
             if sms_on {
                 log::info!("SMS_FORWARDING: on from a previous session — telling the iPhone again");
                 s.queue_event(serde_json::json!({ "type": "sms_activation", "enabled": true }));
+                // Backfill the persistent record: an install from before it existed, or an
+                // OpenBubbles migration (which seeds sms_active), already has forwarding on
+                // for this identity, and Apple won't announce it again.
+                if let Some(k) = s.forwarding_key.clone() {
+                    record_forwarding(&dir, &k, true);
+                }
             }
         }
     }
@@ -3194,10 +3239,22 @@ async fn build_client_and_receive(
                     // Read handles live from rustpush (get_handles = cheap local read)
                     // and pass them into the sync event handler — no cached self set.
                     let my_handles = client.identity.get_handles().await;
-                    let client = client.clone();
-                    let joined = rt().spawn(async move { client.handle(apns_msg).await }).await;
+                    let handler = client.clone();
+                    let joined = rt().spawn(async move { handler.handle(apns_msg).await }).await;
                     match joined {
-                        Ok(Ok(Some(msg))) => push_relay_event(msg, &my_handles, my_sms_gen),
+                        Ok(Ok(Some(msg))) => {
+                            // Apple refreshed the peer cache (a device of ours was added
+                            // or re-registered): announce Messages in iCloud again so the
+                            // iPhone re-evaluates this device. Spawned, never awaited
+                            // here, so a slow IDS lookup can't stall the receive order.
+                            if matches!(msg.message, Message::PeerCacheInvalidate) {
+                                let c = client.clone();
+                                rt().spawn(async move {
+                                    send_enable_messages_in_icloud(&c, "PeerCacheInvalidate").await;
+                                });
+                            }
+                            push_relay_event(msg, &my_handles, my_sms_gen)
+                        }
                         Ok(Ok(None)) => {}
                         Ok(Err(e)) => {
                             let dbg = format!("{e:?}");
@@ -3361,6 +3418,9 @@ fn push_relay_event(mut msg: MessageInst, my_handles: &[String], sms_gen: u64) {
         }
         SMS_ACTIVE.store(*enabled, Ordering::SeqCst);
         save_sms_active(&s.files_dir, *enabled);
+        if let Some(k) = s.forwarding_key.clone() {
+            record_forwarding(&s.files_dir, &k, *enabled);
+        }
         s.queue_event(serde_json::json!({ "type": "sms_activation", "enabled": *enabled }));
         return;
     }
@@ -4648,6 +4708,61 @@ fn reply_part_index(reply_part: &str) -> Option<u64> {
     reply_part.split(':').next()?.trim().parse().ok()
 }
 
+/// The phone-number handle to announce Messages in iCloud from: the chosen send
+/// handle when it is a `tel:` handle, else the first registered `tel:` handle
+/// (which is what the post-login handle picker defaults to). `None` for an
+/// email-only account: there is no number for the iPhone to forward texts to.
+fn icloud_announce_handle(handles: &[String]) -> Option<String> {
+    let preferred = st().send_handle.clone();
+    if preferred.starts_with("tel:") && handles.iter().any(|h| h == &preferred) {
+        return Some(preferred);
+    }
+    handles.iter().find(|h| h.starts_with("tel:")).cloned()
+}
+
+/// Last time [`send_enable_messages_in_icloud`] sent for a PeerCacheInvalidate, in
+/// epoch ms. Apple can push several invalidations in a burst (one per changed
+/// device); one announcement per burst is enough.
+static LAST_MIC_FOR_PCI_MS: AtomicU64 = AtomicU64::new(0);
+const MIC_PCI_DEBOUNCE_MS: u64 = 30_000;
+
+/// Send `EnableMessagesIniCloud(true)` (IDS 148, com.apple.private.alloy.sms) to
+/// our own devices from [`icloud_announce_handle`], the way OpenBubbles does after
+/// login and on PeerCacheInvalidate. The paired iPhone replies with
+/// EnableSmsActivation(true) when Text Message Forwarding is already on for this
+/// device, which `push_relay_event` turns into an `sms_activation` event.
+/// Best-effort: a failure is logged and nothing else depends on it.
+async fn send_enable_messages_in_icloud(client: &Arc<IMClient>, why: &str) {
+    if why == "PeerCacheInvalidate" {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let last = LAST_MIC_FOR_PCI_MS.load(Ordering::SeqCst);
+        if now.saturating_sub(last) < MIC_PCI_DEBOUNCE_MS {
+            log::info!("EnableMessagesIniCloud: skipped ({why}) — sent {}ms ago", now.saturating_sub(last));
+            return;
+        }
+        LAST_MIC_FOR_PCI_MS.store(now, Ordering::SeqCst);
+    }
+    let handles = client.identity.get_handles().await;
+    let Some(handle) = icloud_announce_handle(&handles) else {
+        log::info!("EnableMessagesIniCloud: skipped ({why}) — no tel: handle registered");
+        return;
+    };
+    let conv = ConversationData {
+        participants: vec![handle.clone()],
+        cv_name: None,
+        sender_guid: None,
+        after_guid: None,
+    };
+    let mut inst = MessageInst::new(conv, &handle, Message::EnableMessagesIniCloud(true));
+    match client.send(&mut inst).await {
+        Ok(_) => log::info!("EnableMessagesIniCloud(true) sent ({why}) from {}", log_handle(&handle)),
+        Err(e) => log::warn!("EnableMessagesIniCloud(true) failed ({why}) from {}: {e:?}", log_handle(&handle)),
+    }
+}
+
 /// The user's chosen send-from handle if it's still one of their registered
 /// handles, else the first registered handle.
 fn pick_send_handle(handles: &[String]) -> Option<String> {
@@ -4694,6 +4809,59 @@ fn save_sms_active(dir: &str, on: bool) {
     let _ = std::fs::write(sms_active_path(dir), if on { "1" } else { "0" });
 }
 
+/// Which device identity + Apple account Text Message Forwarding was switched on for.
+///
+/// `sms_active` belongs to one registration and goes with it (sign-in, logout, Apple's
+/// 6005). But the iPhone keys the switch to the flip's registered Mac identity, and
+/// announces `EnableSmsActivation` only the first time it sees that identity (owner,
+/// 10 Dec 2026). So a second setup on the same flip and account would never be told
+/// again. This record outlives registrations so `nativeRegister` can answer for it.
+///
+/// The key is a SHA-256 of the Mac serial (`get_serial_number`, the identity the iPhone
+/// lists under Text Message Forwarding) and the account's IDS `user_id`: another Apple
+/// account, or a new device identity, has its own switch and starts off. Hashed so the
+/// file and the logs never hold either identifier.
+fn forwarding_identity_key(os_config: &Arc<dyn OSConfig>, users: &[IDSUser]) -> Option<String> {
+    let user = users.first()?;
+    let serial = os_config.get_serial_number();
+    if serial.is_empty() || user.user_id.is_empty() {
+        return None;
+    }
+    let digest = Sha256::digest(format!("{serial}|{}", user.user_id).as_bytes());
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn forwarding_known_path(dir: &str) -> std::path::PathBuf {
+    Path::new(dir).join("sms_forwarding_identities.json")
+}
+
+/// The identity keys with forwarding on. Missing or unreadable: none.
+fn load_forwarding_known(dir: &str) -> std::collections::HashSet<String> {
+    std::fs::read_to_string(forwarding_known_path(dir))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Record forwarding `on`/off for identity `key`. Writes only on a change.
+fn record_forwarding(dir: &str, key: &str, on: bool) {
+    let mut known = load_forwarding_known(dir);
+    let changed = if on { known.insert(key.to_string()) } else { known.remove(key) };
+    if !changed {
+        return;
+    }
+    let mut list: Vec<&String> = known.iter().collect();
+    list.sort();
+    match serde_json::to_string(&list) {
+        Ok(t) => match std::fs::write(forwarding_known_path(dir), t) {
+            Ok(()) => log::info!("SMS_FORWARDING: recorded {} for this device identity", if on { "ON" } else { "OFF" }),
+            Err(e) => log::warn!("SMS_FORWARDING: couldn't write the identity record: {e}"),
+        },
+        Err(e) => log::warn!("SMS_FORWARDING: couldn't serialize the identity record: {e}"),
+    }
+}
+
 /// Forwarding is evidently live for this registration without Apple's toggle
 /// message having reached us (it is sent only on a CHANGE, and after a re-setup the
 /// iPhone may address an older registration of this flip). Record it and raise the
@@ -4714,6 +4882,9 @@ fn mark_sms_forwarding_proven(why: &str, sms_gen: u64) {
     log::info!("SMS_FORWARDING: live for this device — {why}");
     SMS_ACTIVE.store(true, Ordering::SeqCst);
     save_sms_active(&s.files_dir, true);
+    if let Some(k) = s.forwarding_key.clone() {
+        record_forwarding(&s.files_dir, &k, true);
+    }
     s.queue_event(serde_json::json!({ "type": "sms_activation", "enabled": true }));
 }
 
