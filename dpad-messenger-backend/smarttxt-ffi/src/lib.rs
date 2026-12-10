@@ -3698,6 +3698,9 @@ fn push_relay_event(mut msg: MessageInst, my_handles: &[String], sms_gen: u64) {
             "type": "tapback",
             "chatGuid": chat_guid,
             "targetGuid": react.to_uuid,
+            // Which part of the target it reacts to: one photo of several sent together
+            // has its own bubble, keyed by this (Kotlin's MessageParts).
+            "targetPart": react.to_part.unwrap_or(0),
             // The reaction message's OWN guid, so a later cross-device "read up to this
             // reaction" can resolve the room: we fold reactions into their target message
             // and never store one under this guid, so the app can't look it up otherwise.
@@ -3912,6 +3915,9 @@ fn push_relay_event(mut msg: MessageInst, my_handles: &[String], sms_gen: u64) {
                 // per-sender names without parsing them out of the (now gid-keyed) guid.
                 "participants": counterparts,
                 "replyToGuid": normal.reply_guid.clone().unwrap_or_default(),
+                // The part replied to ("<part>:<start>:<end>" → part), so a reply to one
+                // photo of several quotes that photo's bubble. 0 when absent.
+                "replyToPart": normal.reply_part.as_deref().and_then(reply_part_index).unwrap_or(0),
                 // A message I sent (incl. from another device that synced here) was
                 // at least delivered — show the receipt, don't leave it plain "Sent".
                 "status": if is_from_me { "delivered" } else { "" },
@@ -4087,9 +4093,12 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
             // ("<part>:<start>:<end>"), not a bare part index — a real client doesn't
             // recognize "r:0:<guid>" as a reply (it shows as a plain message). "0:0:0"
             // = reply to (the whole of) part 0.
-            log::info!("nativeSendText: reply to {reply_to}");
-            msg.reply_guid = Some(reply_to.clone());
-            msg.reply_part = Some("0:0:0".to_string());
+            // A reply to one photo of a multi-photo message names that photo's part
+            // (see `split_part_target`).
+            let (reply_guid, reply_part) = reply_fields(&reply_to);
+            log::info!("nativeSendText: reply to {reply_guid} part={reply_part}");
+            msg.reply_guid = Some(reply_guid);
+            msg.reply_part = Some(reply_part);
         }
         let mut inst = MessageInst::new(
             // Replay the group's real gid + members + name (or the 1:1 recipient) so the
@@ -4340,9 +4349,10 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
         // and "0:0:0" means "(all of) part 0". A bare index is not recognised as a
         // reply by a real client — it renders as an ordinary message.
         if !reply_to.is_empty() {
-            log::info!("nativeSendAttachment: reply to {reply_to}");
-            normal.reply_guid = Some(reply_to.clone());
-            normal.reply_part = Some("0:0:0".to_string());
+            let (reply_guid, reply_part) = reply_fields(&reply_to);
+            log::info!("nativeSendAttachment: reply to {reply_guid} part={reply_part}");
+            normal.reply_guid = Some(reply_guid);
+            normal.reply_part = Some(reply_part);
         }
         let mut inst = MessageInst::new(
             // Replay the group's real gid + members + name (or the 1:1 recipient) so the
@@ -4604,6 +4614,38 @@ fn save_reconcile_now(dir: &str) {
     if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         let _ = std::fs::write(reconcile_stamp_path(dir), now.as_secs().to_string());
     }
+}
+
+/// Split a target Kotlin names as `"<guid>:<part>"` (one photo of a multi-photo
+/// message, whose part is the index in its attachment guid `"<guid>:<idx>"`) into the
+/// guid and the part. A plain guid (a UUID has no colon) gives `None`: part 0, as
+/// every reply and tapback went before parts were tracked. No JNI signature changes,
+/// so an older caller that passes a bare guid keeps working.
+fn split_part_target(target: &str) -> (String, Option<u64>) {
+    if let Some((guid, part)) = target.rsplit_once(':') {
+        if let Ok(n) = part.parse::<u64>() {
+            if !guid.is_empty() {
+                return (guid.to_string(), Some(n));
+            }
+        }
+    }
+    (target.to_string(), None)
+}
+
+/// `reply_guid` and `reply_part` for a reply to `target` (see [`split_part_target`]).
+/// Part 0 keeps the long-standing "0:0:0", which real clients thread as a reply.
+/// Another part is "<part>:0:1": an attachment part is one character long (its
+/// U+FFFC placeholder).
+fn reply_fields(target: &str) -> (String, String) {
+    match split_part_target(target) {
+        (guid, Some(n)) if n > 0 => (guid, format!("{n}:0:1")),
+        (guid, _) => (guid, "0:0:0".to_string()),
+    }
+}
+
+/// The part index at the front of an inbound `reply_part` ("<part>:<start>:<end>").
+fn reply_part_index(reply_part: &str) -> Option<u64> {
+    reply_part.split(':').next()?.trim().parse().ok()
 }
 
 /// The user's chosen send-from handle if it's still one of their registered
@@ -4995,7 +5037,8 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
     associated_message_type: jint,
 ) -> jboolean {
     let chat = jstr(&mut env, &chat_guid);
-    let target = jstr(&mut env, &target_guid);
+    // "<guid>" or, for one photo of a multi-photo message, "<guid>:<part>".
+    let (target, target_part) = split_part_target(&jstr(&mut env, &target_guid));
     let code = associated_message_type as i64;
     let enable = (2000..3000).contains(&code);
     let Some(reaction) = reaction_from_idx(code.rem_euclid(1000) as u64) else {
@@ -5016,7 +5059,7 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
         };
         let react = ReactMessage {
             to_uuid: target.clone(),
-            to_part: Some(0),
+            to_part: Some(target_part.unwrap_or(0)),
             reaction: ReactMessageType::React { reaction, enable },
             to_text: String::new(),
             embedded_profile: None,

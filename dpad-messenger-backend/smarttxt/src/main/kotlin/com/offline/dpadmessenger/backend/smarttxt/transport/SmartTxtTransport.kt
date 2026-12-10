@@ -169,6 +169,9 @@ sealed class TransportEvent {
          *  folded into their target and never stored as their own message. Blank if
          *  unknown (older FFI / relay that doesn't send it). */
         val guid: String = "",
+        /** Which part of [targetGuid] it reacts to (0 = the first, or unknown). One
+         *  photo of several sent together is its own bubble; see MessageParts. */
+        val targetPart: Int = 0,
     ) : TransportEvent()
 
     /** A whole poll cycle's worth of status changes / tapbacks, so a bulk
@@ -303,6 +306,9 @@ data class RelayMessage(
     /** 0 = not read yet. */
     val dateRead: Long = 0L,
     val replyToGuid: String = "",
+    /** Which part of [replyToGuid] this replies to (0 = the first, or unknown). One
+     *  photo of several sent together is its own bubble; see MessageParts. */
+    val replyToPart: Int = 0,
     /** "iMessage" (blue) or "SMS" (green). */
     val service: String = "iMessage",
     /** Explicit status if the relay sends one; otherwise derived from

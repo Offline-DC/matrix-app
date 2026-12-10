@@ -872,7 +872,12 @@ internal class SmartTxtMessageRepository(
                     users[uid] = User(uid, contactName(rm.senderAddress) ?: prettyHandle(rm.senderAddress), colorFor(uid))
                 }
             }
-            val mapped = rm.toDomain()
+            val mapped = rm.toDomain().let { m ->
+                // A reply to one photo of several quotes that photo's bubble (MessageParts).
+                val target = m.replyToId
+                if (target == null || rm.replyToPart <= 0) m
+                else m.copy(replyToId = MessageParts.resolve(byRoom[rm.chatGuid].orEmpty(), target, rm.replyToPart))
+            }
             val list = byRoom[rm.chatGuid].orEmpty().toMutableList()
             // De-dup: replace optimistic copy (by tempGuid) or earlier copy (by id).
             val idx = list.indexOfFirst {
@@ -1156,7 +1161,9 @@ internal class SmartTxtMessageRepository(
             if (e.guid.isNotBlank()) reactionRoomByGuid[e.guid.uppercase()] = e.chatGuid
             val reactorId = if (e.isFromMe) ME else handleToUserId(e.senderAddress)
             val list = byRoom[e.chatGuid].orEmpty().toMutableList()
-            val ti = list.indexOfFirst { it.id == e.targetGuid }
+            // One photo of several sent together is its own bubble (MessageParts).
+            val targetId = MessageParts.resolve(list, e.targetGuid, e.targetPart)
+            val ti = list.indexOfFirst { it.id == targetId }
             var targetBody = ""
             // NEW reaction (this reactor+emoji wasn't already on the target)? APNs
             // redelivers messages/reactions on every reconnect, and a re-received
@@ -1412,11 +1419,7 @@ internal class SmartTxtMessageRepository(
         return maxOf(now, last + 1)
     }
 
-    // A reply to an extra photo bubble replies to the real message (MessageParts).
-    override suspend fun sendMessage(roomId: String, body: String, replyToId: String?): Message =
-        sendTextMessage(roomId, body, replyToId?.let { MessageParts.baseGuid(it) })
-
-    private suspend fun sendTextMessage(roomId: String, body: String, replyToId: String?): Message {
+    override suspend fun sendMessage(roomId: String, body: String, replyToId: String?): Message {
         val tmpId = "tmp_" + System.nanoTime()
         val optimistic = Message(
             id = tmpId, roomId = roomId, senderId = ME, body = body,
@@ -1440,7 +1443,7 @@ internal class SmartTxtMessageRepository(
             requestSave()
         }
         scope.launch {
-            val ack = runCatching { session.sendText(roomId, body, tmpId, replyToId) }
+            val ack = runCatching { session.sendText(roomId, body, tmpId, replyWire(roomId, replyToId)) }
                 .getOrElse { Log.e(TAG, "send failed", it); com.offline.dpadmessenger.backend.smarttxt.transport.SendAck(false) }
             writeLock.withLock {
                 updateMessage(roomId, tmpId) {
@@ -1519,7 +1522,7 @@ internal class SmartTxtMessageRepository(
         val ack = runCatching {
             session.sendAttachment(
                 roomId, failed.id, bytes, att.mimeType, att.name, failed.body,
-                failed.replyToId.orEmpty(),
+                replyWire(roomId, failed.replyToId).orEmpty(),
             )
         }
             .getOrElse {
@@ -1578,12 +1581,12 @@ internal class SmartTxtMessageRepository(
 
     /** Toggle a tapback. Optimistic; the relay's pushed tapback is the source
      *  of truth and reconciles either way. */
-    // A tapback on any photo of a multi-photo message goes on the real message,
-    // which is where Apple's echo of it lands too (MessageParts).
-    override suspend fun toggleReaction(roomId: String, messageId: String, emoji: String) =
-        toggleRealReaction(roomId, MessageParts.baseGuid(messageId), emoji)
-
-    private suspend fun toggleRealReaction(roomId: String, messageId: String, emoji: String) {
+    // A tapback on one photo of a multi-photo message stays on that photo's bubble and
+    // names its part on the wire (MessageParts.wireTarget), so Apple's echo lands back
+    // on the same bubble (onTapbacks resolves the part).
+    override suspend fun toggleReaction(roomId: String, messageId: String, emoji: String) {
+        val wireTarget = messagesByRoom.value[roomId]?.firstOrNull { it.id == messageId }
+            ?.let { MessageParts.wireTarget(it) } ?: MessageParts.baseGuid(messageId)
         var adding = false
         var targetBody = ""
         // Which transport the message being reacted to actually arrived on. A tapback
@@ -1633,7 +1636,7 @@ internal class SmartTxtMessageRepository(
                     session.sendText(roomId, body, temp, null).ok
                 }.getOrDefault(false)
             } else {
-                runCatching { session.sendTapback(roomId, messageId, emoji, remove = !adding) }.getOrDefault(false)
+                runCatching { session.sendTapback(roomId, wireTarget, emoji, remove = !adding) }.getOrDefault(false)
             }
             // As before, a rejection is logged rather than rolled back: the pushed
             // tapback is the source of truth and reconciles either way.
@@ -2030,7 +2033,7 @@ internal class SmartTxtMessageRepository(
                 // plain photo, which reads as "replying with a picture doesn't
                 // work". The text send path has always set this; the attachment
                 // path never did.
-                replyToId = replyToId?.let { MessageParts.baseGuid(it) },
+                replyToId = replyToId,
             )
             writeLock.withLock {
                 messagesByRoom.value = messagesByRoom.value + (roomId to (messagesByRoom.value[roomId].orEmpty() + optimistic))
@@ -2039,7 +2042,7 @@ internal class SmartTxtMessageRepository(
             Log.i(TAG, "sendAttachment: optimistic inserted tmp=$tmpId " +
                 "storeAfterInsert=${messagesByRoom.value[roomId]?.size ?: 0} localCopy=${localPath != null}")
             val ack = runCatching {
-                session.sendAttachment(roomId, tmpId, bytes, mime, name, cap, MessageParts.baseGuid(replyToId.orEmpty()))
+                session.sendAttachment(roomId, tmpId, bytes, mime, name, cap, replyWire(roomId, replyToId).orEmpty())
             }
                 .onFailure { Log.w(TAG, "sendAttachment: transport threw for tmp=$tmpId", it) }
                 .getOrElse { com.offline.dpadmessenger.backend.smarttxt.transport.SendAck(false) }
@@ -2154,6 +2157,14 @@ internal class SmartTxtMessageRepository(
             others.size == 1 -> others[0].displayName.ifBlank { contactName(others[0].address) ?: prettyHandle(others[0].address) }
             else -> others.joinToString(", ") { it.displayName.ifBlank { contactName(it.address) ?: prettyHandle(it.address) } }
         }
+    }
+
+    /** What a reply to bubble [replyToId] names on the wire: its part for one photo of
+     *  several (MessageParts.wireTarget), the plain guid otherwise. */
+    private fun replyWire(roomId: String, replyToId: String?): String? {
+        if (replyToId.isNullOrBlank()) return replyToId
+        return messagesByRoom.value[roomId]?.firstOrNull { it.id == replyToId }
+            ?.let { MessageParts.wireTarget(it) } ?: MessageParts.baseGuid(replyToId)
     }
 
     private fun updateMessage(roomId: String, messageId: String, transform: (Message) -> Message) {

@@ -327,6 +327,7 @@ class NativeRustPushTransport(
                         remove = obj["remove"]?.jsonPrimitive?.content == "true",
                         timestampMs = obj["timestampMs"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L,
                         guid = obj["guid"]?.jsonPrimitive?.content ?: "",
+                        targetPart = obj["targetPart"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0,
                     ),
                 )
                 RelayProtocol.P_CHAT_READ -> {
