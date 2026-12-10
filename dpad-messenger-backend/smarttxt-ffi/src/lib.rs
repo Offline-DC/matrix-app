@@ -3243,6 +3243,24 @@ async fn build_client_and_receive(
                     let joined = rt().spawn(async move { handler.handle(apns_msg).await }).await;
                     match joined {
                         Ok(Ok(Some(msg))) => {
+                            // Certified delivery: confirm EVERY message that asks for it,
+                            // replays included (dedup happens later, in push_relay_event).
+                            // We advertise supports-certified-delivery-v1, so senders
+                            // request it, and rustpush leaves the success path to the
+                            // caller (it only certifies the drop paths itself). Without
+                            // this, Apple redelivers each message ~10–44 times with
+                            // backoff and the sender never sees "Delivered" from us.
+                            // Spawned, never awaited, so receive order isn't stalled.
+                            if let Some(ctx) = msg.certified_context.clone() {
+                                let c = client.clone();
+                                let guid = msg.id.clone();
+                                rt().spawn(async move {
+                                    match c.identity.certify_delivery("com.apple.madrid", &ctx, false).await {
+                                        Ok(()) => log::info!("certified delivery guid={guid}"),
+                                        Err(e) => log::warn!("certify_delivery failed guid={guid}: {e:?}"),
+                                    }
+                                });
+                            }
                             // Apple refreshed the peer cache (a device of ours was added
                             // or re-registered): announce Messages in iCloud again so the
                             // iPhone re-evaluates this device. Spawned, never awaited
