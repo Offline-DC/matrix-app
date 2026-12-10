@@ -80,6 +80,11 @@ data class Message(
     /** True for a green SMS (forwarded via the iPhone) vs a blue iMessage. Drives
      *  the outgoing bubble color. */
     val isSms: Boolean = false,
+    /** Set when this message is one of several photos/videos sent together. The
+     *  timeline folds consecutive messages sharing this id into ONE stacked
+     *  bubble that opens a swipeable carousel (see [TimelineItem.MessageItem.album]).
+     *  Null for an ordinary message. Only Smart Txt sets it today. */
+    val mediaGroupId: String? = null,
 )
 
 @Serializable
@@ -112,7 +117,13 @@ data class RoomSummary(
 sealed class TimelineItem {
     abstract val key: String
 
-    data class MessageItem(val message: Message) : TimelineItem() {
+    data class MessageItem(
+        val message: Message,
+        /** Several photos/videos sent together, in order, [message] first. Empty
+         *  for an ordinary bubble. When non-empty, [message] is the album's
+         *  carrier: its text, reply quote, reactions and receipt are the album's. */
+        val album: List<Message> = emptyList(),
+    ) : TimelineItem() {
         override val key: String get() = "msg-${message.id}"
     }
 

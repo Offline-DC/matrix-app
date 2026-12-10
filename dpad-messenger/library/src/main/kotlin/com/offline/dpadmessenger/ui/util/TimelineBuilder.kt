@@ -11,7 +11,9 @@ import java.util.Locale
  * Fold a flat list of [Message]s into a render-ready [TimelineItem] list, with:
  *  - a [TimelineItem.LoadingOlder] row at the top if [hasMoreOlder] is true,
  *  - a [TimelineItem.DateDivider] inserted whenever the calendar day changes,
- *  - [TimelineItem.MessageItem] for each message in order.
+ *  - [TimelineItem.MessageItem] for each message in order, except that a run of
+ *    photos/videos sent together (same [Message.mediaGroupId]) becomes ONE item
+ *    carrying the whole run as its [TimelineItem.MessageItem.album].
  *
  * Messages are assumed to be sorted ascending by timestamp.
  */
@@ -26,7 +28,11 @@ fun buildTimeline(
     var lastDay: Int? = null
     var lastYear: Int? = null
     val cal = Calendar.getInstance()
-    for (msg in messages) {
+    var i = 0
+    while (i < messages.size) {
+        val msg = messages[i]
+        val album = albumAt(messages, i)
+        i += album.size.coerceAtLeast(1)
         cal.timeInMillis = msg.timestampMs
         val day = cal.get(Calendar.DAY_OF_YEAR)
         val year = cal.get(Calendar.YEAR)
@@ -37,10 +43,34 @@ fun buildTimeline(
             lastDay = day
             lastYear = year
         }
-        out += TimelineItem.MessageItem(msg)
+        out += TimelineItem.MessageItem(msg, album)
     }
     return out
 }
+
+/**
+ * The album starting at [start]: it and every consecutive message after it with the
+ * same [Message.mediaGroupId] that is a viewable photo/video. Empty unless that is
+ * at least two — a lone member (the rest deleted, or not arrived yet) stays an
+ * ordinary bubble.
+ */
+internal fun albumAt(messages: List<Message>, start: Int): List<Message> {
+    val first = messages[start]
+    val group = first.mediaGroupId ?: return emptyList()
+    if (!first.isAlbumMember()) return emptyList()
+    var end = start + 1
+    while (end < messages.size &&
+        messages[end].mediaGroupId == group &&
+        messages[end].isAlbumMember()
+    ) end++
+    return if (end - start >= 2) messages.subList(start, end).toList() else emptyList()
+}
+
+private fun Message.isAlbumMember(): Boolean =
+    !isDeleted && attachment?.kind.let {
+        it == com.offline.dpadmessenger.data.AttachmentKind.IMAGE ||
+            it == com.offline.dpadmessenger.data.AttachmentKind.VIDEO
+    }
 
 internal fun startOfDay(epochMs: Long): Long {
     val cal = Calendar.getInstance().apply {

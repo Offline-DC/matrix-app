@@ -6,6 +6,7 @@ import android.content.Context
 import com.offline.dpadmessenger.backend.core.MediaCache
 import com.offline.dpadmessenger.backend.smarttxt.transport.ChatGuid
 import com.offline.dpadmessenger.backend.smarttxt.transport.Handles
+import com.offline.dpadmessenger.backend.smarttxt.transport.RelayAttachment
 import com.offline.dpadmessenger.backend.smarttxt.transport.RelayChat
 import com.offline.dpadmessenger.backend.smarttxt.transport.RelayMessage
 import com.offline.dpadmessenger.backend.smarttxt.transport.Tapback
@@ -891,10 +892,39 @@ internal class SmartTxtMessageRepository(
                 withAtt.copy(timestampMs = prevTs)
             } else mapped
             if (idx >= 0) list[idx] = preserved else list.add(preserved)
+            // Several attachments sent together (e.g. 3 photos): one extra bubble per
+            // attachment after the first — see MessageParts. Same de-dup as above, by
+            // their deterministic ids, so an APS redelivery replaces rather than
+            // duplicates, keeps a downloaded file, and keeps the first-seen sort key.
+            // They share the primary's timestamp and are appended right after it, so
+            // the stable sort below keeps them together and in the sender's order.
+            val extras = rm.extraParts(preserved)
+            for (part in extras) {
+                val pi = list.indexOfFirst { it.id == part.id }
+                if (pi < 0) { list.add(part); continue }
+                val prev = list[pi]
+                val prevPath = prev.attachment?.localPath
+                list[pi] = part.copy(
+                    timestampMs = prev.timestampMs,
+                    reactions = prev.reactions,
+                    attachment = if (prevPath != null) part.attachment?.copy(localPath = prevPath) else part.attachment,
+                )
+            }
+            // An unsent message takes its extra bubbles with it.
+            if (preserved.isDeleted) {
+                for (i in list.indices) {
+                    if (MessageParts.isExtraPartOf(list[i].id, preserved.id) && !list[i].isDeleted) {
+                        list[i] = list[i].copy(isDeleted = true, body = "")
+                    }
+                }
+            }
             byRoom[rm.chatGuid] = list
             // Pull voice-memo bytes down now so the bubble can show its length
             // without waiting for a tap. Queued, not awaited — the lock is held here.
             maybePrefetchAudio(preserved)
+            for (part in extras) {
+                list.firstOrNull { it.id == part.id }?.let { maybePrefetchAudio(it) }
+            }
             touched.add(rm.chatGuid)   // sorted + capped once after the loop
             if (!rm.isFromMe && rm.chatGuid != activeRoomId) {
                 unread[rm.chatGuid] = (unread[rm.chatGuid] ?: 0) + (if (isNew) 1 else 0)
@@ -1093,6 +1123,14 @@ internal class SmartTxtMessageRepository(
                     else -> cur.errorReason
                 },
             )
+            // The extra bubbles of a multi-attachment message (MessageParts) are the
+            // same message on the wire, so they follow its status.
+            val primary = list[idx]
+            for (i in list.indices) {
+                val m = list[i]
+                if (!MessageParts.isExtraPartOf(m.id, primary.id)) continue
+                list[i] = m.copy(status = primary.status, isSms = primary.isSms, errorReason = primary.errorReason)
+            }
             byRoom[e.chatGuid] = list
             changed = true
         }
@@ -1274,7 +1312,14 @@ internal class SmartTxtMessageRepository(
             Log.d(TAG, "notify skip: backfill ts=${mapped.timestampMs} sessionStart=$sessionStartMs")
             return
         }
-        val body = mapped.body.ifBlank { if (rm.attachments.isNotEmpty()) "Sent an attachment" else "" }
+        val body = mapped.body.ifBlank {
+            when {
+                rm.attachments.size > 1 && rm.attachments.all { it.kind == "image" } -> "Sent ${rm.attachments.size} photos"
+                rm.attachments.size > 1 -> "Sent ${rm.attachments.size} attachments"
+                rm.attachments.isNotEmpty() -> "Sent an attachment"
+                else -> ""
+            }
+        }
         if (body.isBlank()) { Log.d(TAG, "notify skip: blank body ${rm.chatGuid}"); return }
         Log.i(TAG, "notify: room=${rm.chatGuid} screenOn=$screenOn body=${redactForLog(body)}")
         notifier.notifyIncoming(
@@ -1367,7 +1412,11 @@ internal class SmartTxtMessageRepository(
         return maxOf(now, last + 1)
     }
 
-    override suspend fun sendMessage(roomId: String, body: String, replyToId: String?): Message {
+    // A reply to an extra photo bubble replies to the real message (MessageParts).
+    override suspend fun sendMessage(roomId: String, body: String, replyToId: String?): Message =
+        sendTextMessage(roomId, body, replyToId?.let { MessageParts.baseGuid(it) })
+
+    private suspend fun sendTextMessage(roomId: String, body: String, replyToId: String?): Message {
         val tmpId = "tmp_" + System.nanoTime()
         val optimistic = Message(
             id = tmpId, roomId = roomId, senderId = ME, body = body,
@@ -1490,7 +1539,10 @@ internal class SmartTxtMessageRepository(
     }
 
     /** SmartTxt edit (15-min window). Optimistic; relay echo is source of truth. */
-    override suspend fun editMessage(roomId: String, messageId: String, newBody: String) {
+    override suspend fun editMessage(roomId: String, messageId: String, newBody: String) =
+        editRealMessage(roomId, MessageParts.baseGuid(messageId), newBody)
+
+    private suspend fun editRealMessage(roomId: String, messageId: String, newBody: String) {
         val msg = messagesByRoom.value[roomId]?.firstOrNull { it.id == messageId } ?: return
         if (!msg.isOutgoing) return
         writeLock.withLock {
@@ -1504,11 +1556,18 @@ internal class SmartTxtMessageRepository(
     }
 
     /** SmartTxt unsend (2-min window) → mark deleted locally, send unsend. */
-    override suspend fun deleteMessage(roomId: String, messageId: String) {
+    // Unsend is per message, so unsending any photo of a multi-photo message
+    // unsends all of them (MessageParts).
+    override suspend fun deleteMessage(roomId: String, messageId: String) =
+        unsendRealMessage(roomId, MessageParts.baseGuid(messageId))
+
+    private suspend fun unsendRealMessage(roomId: String, messageId: String) {
         val msg = messagesByRoom.value[roomId]?.firstOrNull { it.id == messageId } ?: return
         if (!msg.isOutgoing) return
         writeLock.withLock {
-            updateMessage(roomId, messageId) { it.copy(isDeleted = true, body = "") }
+            messagesByRoom.value[roomId].orEmpty()
+                .filter { it.id == messageId || MessageParts.isExtraPartOf(it.id, messageId) }
+                .forEach { part -> updateMessage(roomId, part.id) { it.copy(isDeleted = true, body = "") } }
             requestSave()
         }
         scope.launch {
@@ -1519,7 +1578,12 @@ internal class SmartTxtMessageRepository(
 
     /** Toggle a tapback. Optimistic; the relay's pushed tapback is the source
      *  of truth and reconciles either way. */
-    override suspend fun toggleReaction(roomId: String, messageId: String, emoji: String) {
+    // A tapback on any photo of a multi-photo message goes on the real message,
+    // which is where Apple's echo of it lands too (MessageParts).
+    override suspend fun toggleReaction(roomId: String, messageId: String, emoji: String) =
+        toggleRealReaction(roomId, MessageParts.baseGuid(messageId), emoji)
+
+    private suspend fun toggleRealReaction(roomId: String, messageId: String, emoji: String) {
         var adding = false
         var targetBody = ""
         // Which transport the message being reacted to actually arrived on. A tapback
@@ -1655,6 +1719,7 @@ internal class SmartTxtMessageRepository(
         val lastInboundGuid = messagesByRoom.value[roomId]
             ?.lastOrNull { !it.isOutgoing && !it.isDeleted }
             ?.id
+            ?.let { MessageParts.baseGuid(it) }
         if (lastInboundGuid.isNullOrBlank()) {
             // No inbound message (e.g. a thread where only I've sent, or one whose
             // inbound messages are all deleted) — nothing to mark read. Logged so a
@@ -1965,7 +2030,7 @@ internal class SmartTxtMessageRepository(
                 // plain photo, which reads as "replying with a picture doesn't
                 // work". The text send path has always set this; the attachment
                 // path never did.
-                replyToId = replyToId,
+                replyToId = replyToId?.let { MessageParts.baseGuid(it) },
             )
             writeLock.withLock {
                 messagesByRoom.value = messagesByRoom.value + (roomId to (messagesByRoom.value[roomId].orEmpty() + optimistic))
@@ -1974,7 +2039,7 @@ internal class SmartTxtMessageRepository(
             Log.i(TAG, "sendAttachment: optimistic inserted tmp=$tmpId " +
                 "storeAfterInsert=${messagesByRoom.value[roomId]?.size ?: 0} localCopy=${localPath != null}")
             val ack = runCatching {
-                session.sendAttachment(roomId, tmpId, bytes, mime, name, cap, replyToId.orEmpty())
+                session.sendAttachment(roomId, tmpId, bytes, mime, name, cap, MessageParts.baseGuid(replyToId.orEmpty()))
             }
                 .onFailure { Log.w(TAG, "sendAttachment: transport threw for tmp=$tmpId", it) }
                 .getOrElse { com.offline.dpadmessenger.backend.smarttxt.transport.SendAck(false) }
@@ -2020,18 +2085,38 @@ internal class SmartTxtMessageRepository(
 
     // ---- mapping helpers ----------------------------------------------------
 
-    private fun RelayMessage.toDomain(): Message {
-        val att = attachments.firstOrNull()?.let { a ->
-            Attachment(
-                kind = when (a.kind) {
-                    "image" -> AttachmentKind.IMAGE
-                    "video" -> AttachmentKind.VIDEO
-                    "audio" -> AttachmentKind.AUDIO
-                    else -> AttachmentKind.OTHER
-                },
-                mimeType = a.mimeType, name = a.name, downloadToken = a.guid, localPath = null,
+    private fun RelayAttachment.toDomain(): Attachment = Attachment(
+        kind = when (kind) {
+            "image" -> AttachmentKind.IMAGE
+            "video" -> AttachmentKind.VIDEO
+            "audio" -> AttachmentKind.AUDIO
+            else -> AttachmentKind.OTHER
+        },
+        mimeType = mimeType, name = name, downloadToken = guid, localPath = null,
+    )
+
+    /**
+     * The extra bubbles of a message carrying several attachments (several photos
+     * sent together): one per attachment after the first, which stays on [primary].
+     * See [MessageParts]. Empty for the usual zero/one-attachment message, and for
+     * an unsent one (nothing left to show).
+     */
+    private fun RelayMessage.extraParts(primary: Message): List<Message> {
+        if (isUnsent || attachments.size < 2) return emptyList()
+        return attachments.drop(1).mapIndexed { i, a ->
+            primary.copy(
+                id = MessageParts.partId(primary.id, i + 1),
+                body = "",
+                replyToId = null,   // the reply quote shows once, on the first bubble
+                reactions = emptyMap(),
+                editedAtMs = null,
+                attachment = a.toDomain(),
             )
         }
+    }
+
+    private fun RelayMessage.toDomain(): Message {
+        val att = attachments.firstOrNull()?.toDomain()
         return Message(
             id = guid.ifBlank { tempGuid },
             roomId = chatGuid,

@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -117,6 +118,10 @@ fun MessageBubble(
     mediaFailed: Boolean = false,
     /** Tap/OK on a media bubble: load it (first tap) or view it (once loaded). */
     onMediaActivate: () -> Unit = {},
+    /** Several photos/videos sent together, [message] first. When it has two or
+     *  more, the media area draws them as one stack and [onMediaActivate] opens
+     *  the album's carousel. */
+    album: List<Message> = emptyList(),
     /**
      * Returns the chat list's viewport bounds in window pixels as
      * (topY, bottomY), or null if not yet measured. When provided, DPAD
@@ -492,7 +497,13 @@ fun MessageBubble(
                     val attachment = message.attachment
                     if (attachment != null && !message.isDeleted) {
                         Box {
-                            MediaBlock(
+                            if (album.size >= 2) {
+                                AlbumStack(
+                                    album = album,
+                                    isDownloading = isDownloadingMedia,
+                                    failed = mediaFailed,
+                                )
+                            } else MediaBlock(
                                 attachment = attachment,
                                 isDownloading = isDownloadingMedia,
                                 failed = mediaFailed,
@@ -1086,6 +1097,63 @@ private fun MediaBlock(
                     else LocalDpadMessengerColors.current.mutedText,
                 )
             }
+        }
+    }
+}
+
+/**
+ * Several photos/videos sent together, drawn as one pile: the first item as the
+ * usual thumbnail on top, up to two plain cards fanned out behind it, and a count
+ * badge. OK on the bubble opens the carousel (see ChatScreen's onMediaActivate).
+ *
+ * The cards behind are deliberately NOT decoded thumbnails: on a 512 MB handset a
+ * thread of albums would otherwise decode three bitmaps per bubble just to show
+ * their edges.
+ */
+@Composable
+private fun AlbumStack(
+    album: List<Message>,
+    isDownloading: Boolean,
+    failed: Boolean,
+) {
+    val first = album.first()
+    val attachment = first.attachment ?: return
+    val behind = (album.size - 1).coerceAtMost(2)
+    val step = 5.dp
+    val shape = RoundedCornerShape(10.dp)
+    // Room for the fanned cards above and to the right of the front one.
+    Box(Modifier.padding(top = step * behind, end = step * behind)) {
+        for (k in behind downTo 1) {
+            Box(
+                Modifier
+                    .offset(x = step * k, y = -step * k)
+                    .padding(top = 2.dp)
+                    .width(200.dp)
+                    .height(150.dp)
+                    .graphicsLayer { rotationZ = k * 2.5f }
+                    .clip(shape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .border(1.5.dp, Color.White.copy(alpha = 0.85f), shape),
+            )
+        }
+        Box {
+            MediaBlock(
+                attachment = attachment,
+                isDownloading = isDownloading,
+                failed = failed,
+                messageTimestampMs = first.timestampMs,
+            )
+            val allPhotos = album.all { it.attachment?.kind == com.offline.dpadmessenger.data.AttachmentKind.IMAGE }
+            Text(
+                text = if (allPhotos) "${album.size} photos" else "${album.size} items",
+                color = Color.White,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(3.dp))
+                    .padding(horizontal = 5.dp, vertical = 1.dp),
+            )
         }
     }
 }
