@@ -116,6 +116,10 @@ fun ChatScreen(
     var mediaViewer by remember {
         mutableStateOf<Pair<String, com.offline.dpadmessenger.data.AttachmentKind>?>(null)
     }
+    // Fullscreen carousel for an album (several photos/videos sent together): the
+    // members' message ids, in order. Null = closed. Pages are looked up live from
+    // the timeline, so a photo that finishes downloading appears in place.
+    var albumViewer by remember { mutableStateOf<List<String>?>(null) }
 
     val composerFr = remember { FocusRequester() }
     val lastBubbleFr = remember { FocusRequester() }
@@ -185,6 +189,25 @@ fun ChatScreen(
         } else if (msg.id !in downloadingMedia) {
             viewModel.downloadMedia(msg.id)
         }
+    }
+
+    // Tap/OK on a stacked album bubble: open the carousel at once and fetch every
+    // member that isn't here yet — each page shows "loading" until its file lands.
+    val onAlbumActivate: (List<Message>) -> Unit = activate@{ album ->
+        val carrier = album.first()
+        if (carrier.isOutgoing && carrier.status == com.offline.dpadmessenger.data.MessageStatus.FAILED) {
+            viewModel.openMessageSheet(carrier)
+            return@activate
+        }
+        for (m in album) {
+            val a = m.attachment ?: continue
+            val have = a.localPath?.let { java.io.File(it).exists() } == true
+            if (!have && a.downloadToken.isNotBlank() && m.id !in downloadingMedia) {
+                viewModel.downloadMedia(m.id)
+            }
+        }
+        mediaReturnId = carrier.id
+        albumViewer = album.map { it.id }
     }
 
     // No parent-side focus retry — the DpadComposer handles initial focus
@@ -291,6 +314,7 @@ fun ChatScreen(
                 downloadingMedia = downloadingMedia,
                 failedMedia = failedMedia,
                 onMediaActivate = onMediaActivate,
+                onAlbumActivate = onAlbumActivate,
                 modifier = Modifier.weight(1f),
             )
             BannerRegion(
@@ -416,6 +440,17 @@ fun ChatScreen(
         )
     }
 
+    // Return focus to the bubble whose media was opened. If that bubble is no
+    // longer composed (scrolled far off), fall back to the composer so focus is
+    // never lost.
+    fun refocusAfterViewer() {
+        scope.launch {
+            withFrameNanos {}
+            val landed = runCatching { mediaReturnFr.requestFocus() }.isSuccess
+            if (!landed) runCatching { composerFr.requestFocus() }
+        }
+    }
+
     // Fullscreen image/video viewer overlay.
     mediaViewer?.let { (path, kind) ->
         FullscreenMediaViewer(
@@ -423,16 +458,41 @@ fun ChatScreen(
             kind = kind,
             onClose = {
                 mediaViewer = null
-                // Return focus to the bubble whose media was opened. If that
-                // bubble is no longer composed (scrolled far off), fall back to
-                // the composer so focus is never lost.
-                scope.launch {
-                    withFrameNanos {}
-                    val landed = runCatching { mediaReturnFr.requestFocus() }.isSuccess
-                    if (!landed) runCatching { composerFr.requestFocus() }
-                }
+                refocusAfterViewer()
             },
         )
+    }
+
+    // Fullscreen album carousel.
+    albumViewer?.let { ids ->
+        val byId = remember(timeline) {
+            timeline.asSequence()
+                .filterIsInstance<TimelineItem.MessageItem>()
+                .flatMap { item -> if (item.album.isEmpty()) sequenceOf(item.message) else item.album.asSequence() }
+                .associateBy { it.id }
+        }
+        // Members that are gone (unsent, or aged out) drop out of the carousel.
+        val members = ids.mapNotNull { id -> byId[id]?.takeIf { it.attachment != null } }
+        if (members.isEmpty()) {
+            LaunchedEffect(Unit) { albumViewer = null; refocusAfterViewer() }
+        } else {
+            FullscreenMediaViewer(
+                pages = members.map { m ->
+                    val a = m.attachment!!
+                    MediaPage(
+                        path = a.localPath?.takeIf { java.io.File(it).exists() },
+                        kind = a.kind,
+                        failed = m.id in failedMedia && m.id !in downloadingMedia,
+                    )
+                },
+                initialIndex = 0,
+                onClose = {
+                    albumViewer = null
+                    refocusAfterViewer()
+                },
+                onRetry = { i -> members.getOrNull(i)?.let { viewModel.downloadMedia(it.id) } },
+            )
+        }
     }
 }
 
@@ -493,6 +553,7 @@ private fun Timeline(
     downloadingMedia: Set<String>,
     failedMedia: Set<String>,
     onMediaActivate: (Message) -> Unit,
+    onAlbumActivate: (List<Message>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     // reverseLayout = true means item index 0 is anchored at the BOTTOM of
@@ -677,7 +738,10 @@ private fun Timeline(
                             extraFocusRequesters = if (msg.id == returnFocusId) listOf(returnFocusRequester) else emptyList(),
                             isDownloadingMedia = msg.id in downloadingMedia,
                             mediaFailed = msg.id in failedMedia,
-                            onMediaActivate = { onMediaActivate(msg) },
+                            onMediaActivate = {
+                                if (item.album.size >= 2) onAlbumActivate(item.album) else onMediaActivate(msg)
+                            },
+                            album = item.album,
                             getListViewport = { listViewport },
                         )
                     }

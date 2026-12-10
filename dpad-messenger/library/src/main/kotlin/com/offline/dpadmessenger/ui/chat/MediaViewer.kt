@@ -6,7 +6,15 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.key
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -93,16 +101,72 @@ fun FullscreenMediaViewer(
     path: String,
     kind: AttachmentKind,
     onClose: () -> Unit,
+) = FullscreenMediaViewer(
+    pages = listOf(MediaPage(path, kind)),
+    initialIndex = 0,
+    onClose = onClose,
+)
+
+/**
+ * One page of the viewer. [path] is null while that item is still downloading
+ * ([failed] once the download gave up) — an album's carousel opens at once and
+ * fills its pages in as they arrive.
+ */
+data class MediaPage(
+    val path: String?,
+    val kind: AttachmentKind,
+    val failed: Boolean = false,
+)
+
+/**
+ * The viewer as a carousel: several photos/videos sent together, LEFT / RIGHT to
+ * move between them (they don't wrap), dots along the bottom saying where you are.
+ * Zoom mode keeps the arrows for panning, as before; leave zoom to page again.
+ *
+ * [onRetry] is called with a page's index when OK is pressed on a page whose
+ * download failed.
+ */
+@Composable
+fun FullscreenMediaViewer(
+    pages: List<MediaPage>,
+    initialIndex: Int,
+    onClose: () -> Unit,
+    onRetry: (Int) -> Unit = {},
 ) {
+    if (pages.isEmpty()) return
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val isVideo = kind == AttachmentKind.VIDEO
+
+    var index by remember { mutableStateOf(initialIndex.coerceIn(0, pages.lastIndex)) }
+    // Which way the last page turn went (+1 forward, -1 back), so the new page
+    // slides in from the matching side.
+    var turnDir by remember { mutableStateOf(0) }
+    val page = pages[index.coerceIn(0, pages.lastIndex)]
+    val path = page.path
+    val kind = page.kind
+    val isVideo = kind == AttachmentKind.VIDEO && path != null
 
     var showOptions by remember { mutableStateOf(false) }
     var zoomMode by remember { mutableStateOf(false) }
     val zoom = remember { ZoomState() }
-    val video = remember { VideoHandle() }
+    // One per page: a page turn disposes the old VideoView, and a shared handle
+    // could be detached by the outgoing player after the incoming one attached.
+    val video = remember(index) { VideoHandle() }
     val keyFocus = remember { FocusRequester() }
+
+    val paging = PageTurner(
+        count = pages.size,
+        onTurn = { delta ->
+            val next = (index + delta).coerceIn(0, pages.lastIndex)
+            if (next != index) {
+                turnDir = delta
+                index = next
+                zoomMode = false
+                zoom.reset()
+            }
+        },
+        onRetryCurrent = { if (page.path == null && page.failed) onRetry(index) },
+    )
 
     // ONE handler, not three nested ones. The viewer has three closable layers and
     // the order they unwind in is the point: from inside a zoomed photo, Back is
@@ -144,7 +208,7 @@ fun FullscreenMediaViewer(
             // sheet, and the sheet's keys go dead with it still on screen.
             .focusable(enabled = !showOptions)
             .onPreviewKeyEvent { event ->
-                onViewerKey(event, isVideo, zoomMode, showOptions, zoom, video)
+                onViewerKey(event, isVideo, zoomMode, showOptions, zoom, video, paging)
             },
     ) {
         Box(
@@ -154,10 +218,43 @@ fun FullscreenMediaViewer(
                 .onSizeChanged { zoom.boxSize = it },
             contentAlignment = Alignment.Center,
         ) {
-            when {
-                isVideo -> VideoPlayer(path, video, keyFocus)
-                else -> ImageContent(path, zoom)
+            // key(index): each page is its own composition, so a page turn drops
+            // the old picture/player outright instead of morphing one into the other.
+            key(index) {
+                val shift = remember { Animatable(turnDir.toFloat()) }
+                LaunchedEffect(Unit) { shift.animateTo(0f, tween(durationMillis = 180)) }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { translationX = shift.value * size.width },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when {
+                        path == null && page.failed -> Text(
+                            text = "Couldn't load this ${if (kind == AttachmentKind.VIDEO) "video" else "photo"} — press OK to retry",
+                            color = Color.White,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                        path == null -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(color = Color.White)
+                            Text(
+                                text = if (kind == AttachmentKind.VIDEO) "loading video…" else "loading photo…",
+                                color = Color.White,
+                                modifier = Modifier.padding(top = 12.dp),
+                            )
+                        }
+                        isVideo -> VideoPlayer(path, video, keyFocus)
+                        else -> ImageContent(path, zoom)
+                    }
+                }
             }
+            if (pages.size > 1 && !zoomMode) PageDots(
+                count = pages.size,
+                current = index,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 8.dp),
+            )
         }
 
         // Released entirely while the sheet is up, rather than left underneath
@@ -174,8 +271,10 @@ fun FullscreenMediaViewer(
                 // that disappears when you reach maximum zoom reads as broken, and
                 // the bar has no way to show a disabled key. The press no-ops.
                 SoftKey("zoom out") { zoom.zoomOut() }
-            } else {
+            } else if (path != null) {
                 SoftKey("options") { showOptions = true }
+            } else {
+                null
             },
             // Label only, no action — even here, where the screen genuinely owns
             // DPAD_CENTER. If the bar carried the action too, a firmware that
@@ -208,7 +307,7 @@ fun FullscreenMediaViewer(
             onSave = {
                 showOptions = false
                 scope.launch {
-                    val saved = withContext(Dispatchers.IO) {
+                    val saved = path != null && withContext(Dispatchers.IO) {
                         saveMediaToGallery(context, path, kind)
                     }
                     // A toast, not a notification: this is the answer to something
@@ -246,6 +345,7 @@ private fun onViewerKey(
     showOptions: Boolean,
     zoom: ZoomState,
     video: VideoHandle,
+    paging: PageTurner,
 ): Boolean {
     if (event.type == KeyEventType.KeyUp) {
         // Release the shared OK gate. A row in the options sheet acquires it on
@@ -269,10 +369,41 @@ private fun onViewerKey(
         // right to see what's off the right edge.
         Key.DirectionUp -> { if (zoomMode) zoom.pan(0f, PAN_STEP); true }
         Key.DirectionDown -> { if (zoomMode) zoom.pan(0f, -PAN_STEP); true }
-        Key.DirectionLeft -> { if (zoomMode) zoom.pan(PAN_STEP, 0f); true }
-        Key.DirectionRight -> { if (zoomMode) zoom.pan(-PAN_STEP, 0f); true }
-        Key.DirectionCenter, Key.Enter -> { if (isVideo && !zoomMode) video.toggle(); true }
+        // Outside zoom, LEFT / RIGHT turn the carousel's pages (a no-op with one).
+        Key.DirectionLeft -> { if (zoomMode) zoom.pan(PAN_STEP, 0f) else paging.onTurn(-1); true }
+        Key.DirectionRight -> { if (zoomMode) zoom.pan(-PAN_STEP, 0f) else paging.onTurn(1); true }
+        Key.DirectionCenter, Key.Enter -> {
+            if (isVideo && !zoomMode) video.toggle() else paging.onRetryCurrent()
+            true
+        }
         else -> false
+    }
+}
+
+/** The carousel's controls as the key handler sees them. */
+private class PageTurner(
+    val count: Int,
+    val onTurn: (delta: Int) -> Unit,
+    val onRetryCurrent: () -> Unit,
+)
+
+/** Where you are in the carousel: one dot per page, the current one solid. */
+@Composable
+private fun PageDots(count: Int, current: Int, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        repeat(count) { i ->
+            Box(
+                Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(if (i == current) Color.White else Color.White.copy(alpha = 0.35f)),
+            )
+        }
     }
 }
 
