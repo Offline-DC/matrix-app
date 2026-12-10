@@ -139,7 +139,7 @@ internal fun SmartTxtDebugDialog(
                 }
 
                 DebugRow("Export logs now") {
-                    Toast.makeText(context, "Exporting...", Toast.LENGTH_SHORT).show()
+                    com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(context, "Exporting...", Toast.LENGTH_SHORT).show()
                     scope.launch {
                         val r = withContext(Dispatchers.IO) {
                             SmartTxtLogExporter.export(context.applicationContext)
