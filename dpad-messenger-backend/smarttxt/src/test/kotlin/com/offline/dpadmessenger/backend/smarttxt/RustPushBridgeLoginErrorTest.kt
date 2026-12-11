@@ -87,6 +87,49 @@ class RustPushBridgeLoginErrorTest {
         )
     }
 
+    // matrix-app#38: Apple accepts the Apple ID and password, then refuses the account
+    // step with "Cannot create another iCloud account with this device". This raw text,
+    // exactly as the customers' logs show it, used to fall through to the "Technical
+    // detail" fallback, which put Apple's own advice to "create a new one" (a new Apple
+    // ID) on the card. That advice is wrong for our customers.
+    private val iCloudDeviceLimitRaw =
+        "login_apple_delegates: Failed to authenticate. Try logging in to account.apple.com " +
+            "to fix your Apple Account or create a new one: " +
+            "Some(\"Cannot create another iCloud account with this device\")"
+
+    @Test
+    fun `Apple's iCloud device limit maps to plain copy, not the technical fallback`() {
+        val shown = RustPushBridge.humanizeLoginError(iCloudDeviceLimitRaw)
+        assertEquals(
+            "Apple won't set up iMessage on this phone right now. Please try once more " +
+                "later today. If you see this again, don't keep retrying: email " +
+                "support@dumb.co and we'll help. (Technical detail: iCloud device limit)",
+            shown,
+        )
+        // Must not repeat Apple's "create a new one" advice (a new Apple ID is the wrong
+        // fix), nor invite quick repeated retries (each is a full sign-in against Apple).
+        assertTrue(shown, !shown.contains("create a new one"))
+        assertTrue(shown, !shown.contains("few minutes"))
+        assertTrue(shown, !shown.startsWith("Sign-in failed."))
+    }
+
+    @Test
+    fun `the iCloud device limit stays a terminal failure`() {
+        // Already terminal through "failed to authenticate"; pinned so a later narrowing of
+        // that match can't turn this into a silent background retry loop.
+        assertTrue(SmartTxtRepository.isTerminalFailure(iCloudDeviceLimitRaw))
+    }
+
+    @Test
+    fun `the iCloud device limit is matched regardless of case and wrapper text`() {
+        // rustpush may change the Some("…") wrapper or the casing; the reason itself is
+        // Apple's and is what we match on.
+        val shown = RustPushBridge.humanizeLoginError(
+            "register: CANNOT CREATE ANOTHER ICLOUD ACCOUNT WITH THIS DEVICE",
+        )
+        assertTrue(shown, shown.startsWith("Apple won't set up iMessage on this phone right now."))
+    }
+
     @Test
     fun `an empty error maps to the plain retry message`() {
         assertEquals("Sign-in failed. Please try again.", RustPushBridge.humanizeLoginError(""))
