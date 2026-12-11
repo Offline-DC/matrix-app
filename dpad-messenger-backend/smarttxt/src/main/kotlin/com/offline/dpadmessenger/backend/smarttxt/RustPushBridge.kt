@@ -525,6 +525,30 @@ class RustPushBridge(
                 lower.contains("bad credentials") || lower.contains("needslogin") ||
                     lower.contains("-20101") || lower.contains("authentication failed") ->
                     "Your Apple ID or password is incorrect. Check them and try again."
+                // The next two sit ABOVE the generic "2fa" branch on purpose. The FFI
+                // prefixes every error from the verification-code step with
+                // `verify_2fa:` (smarttxt-ffi lib.rs), so anything from that step
+                // contains "2fa" and used to land on "That verification code didn't
+                // work" — whatever actually went wrong. matrix-app#42 (Dec 2026 log
+                // triage): Apple had LOCKED a customer's Apple Account (-20209), and a
+                // moment earlier the phone had no internet; both were shown as a wrong
+                // code, so the customer kept requesting codes that could never work.
+                //
+                // Locked account: matched narrowly (Apple's -20209 code or its wording),
+                // not on a bare "locked", which would also catch e.g. a SQLite
+                // "database is locked". Apple's own text sends people to iForgot.
+                lower.contains("-20209") || lower.contains("locked for security") ||
+                    lower.contains("iforgot") ->
+                    "Apple has locked this Apple Account for security reasons. Unlock it at " +
+                        "iforgot.apple.com, then sign in again."
+                // No network at the moment of the request: the DNS lookup failed.
+                // Deliberately NOT a bare "error trying to connect": reqwest uses that
+                // phrase for TLS failures too (e.g. an expired/not-yet-valid peer
+                // certificate from a wrong handset clock), which must keep the
+                // technical-detail fallback support relies on. Below the anisette and
+                // timeout branches, so those keep their copy.
+                lower.contains("dns error") || lower.contains("failed to lookup address") ->
+                    "Couldn't connect to Apple's servers. Check your internet connection and try again."
                 lower.contains("2fa") || lower.contains("two-factor") || lower.contains("two factor") ||
                     lower.contains("verification code") ->
                     "That verification code didn't work. Request a new code and try again."
@@ -534,7 +558,8 @@ class RustPushBridge(
                     "This device isn't fully set up for iMessage yet. Reopen the app to finish device " +
                         "setup, then try again."
                 lower.contains("locked") ->
-                    "This Apple ID appears to be locked. Unlock it at appleid.apple.com, then try again."
+                    "Apple has locked this Apple Account for security reasons. Unlock it at " +
+                        "iforgot.apple.com, then sign in again."
                 status != null ->
                     "The server returned an error (HTTP $status). This is usually server-side — try again shortly."
                 else -> "Sign-in failed. (Technical detail: ${technicalTail(r)})"
