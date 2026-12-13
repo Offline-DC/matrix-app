@@ -214,7 +214,16 @@ fun GoogleMessagesApp(
             GoogleMessagesRepository.authExpiredFlow()
                 ?: kotlinx.coroutines.flow.MutableStateFlow(false)
         }
-        val authExpired by authExpiredFlow.collectAsState()
+        // collectAsState() keeps its last value for a frame when the flow it watches is
+        // swapped (produceState remembers its state without a key). Right after an
+        // emoji re-link swaps in the new session it still read the OLD session's
+        // `true`, so the reconnect page flashed up after the emoji — and showing it
+        // also suppressed the link-broken notification for the NEW session's next
+        // real unpair (13 Dec beta log: "re-link page shown" 0.5s after
+        // "REPAIR RESULT=PAIRED"). AND-ing with the current flow's own value fixes
+        // both: a fresh session's flow is false from the first frame.
+        val authExpiredCollected by authExpiredFlow.collectAsState()
+        val authExpired = authExpiredCollected && authExpiredFlow.value
         val authExpiredReasonFlow = remember(sessionGeneration) {
             GoogleMessagesRepository.authExpiredReasonFlow()
                 ?: kotlinx.coroutines.flow.MutableStateFlow<AuthFailureReason?>(null)
@@ -488,7 +497,13 @@ fun GoogleMessagesApp(
             // The page IS the alert now: take the "Texts aren't syncing" notification
             // down as soon as it is on screen, and stop it being re-posted. Keyed on
             // Unit so it fires once per entry into this branch, not per recomposition.
-            LaunchedEffect(Unit) { GoogleMessagesNotifier.onReconnectPageShown(context) }
+            LaunchedEffect(Unit) {
+                android.util.Log.w(
+                    "GMSession",
+                    "reconnect page shown (reason=$authExpiredReason generation=$sessionGeneration)",
+                )
+                GoogleMessagesNotifier.onReconnectPageShown(context)
+            }
             GoogleMessagesReconnectScreen(
                 onRelink = relink,
                 reason = authExpiredReason,
