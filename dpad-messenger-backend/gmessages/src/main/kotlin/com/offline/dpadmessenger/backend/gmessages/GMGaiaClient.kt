@@ -51,6 +51,23 @@ class GMGaiaClient(context: Context) {
     @Volatile var lastError: String? = null
         private set
 
+    /**
+     * True when the most recent [run] failed because Google refused the LOGIN itself:
+     * required cookies missing, the freshness mint rejected with 401/403, or SignInGaia
+     * answering 401/403. False for network errors, rate limits, the phone not
+     * answering, a declined or mismatched emoji, or error 3/32.
+     *
+     * The emoji-only re-link reads this to decide whether the stored login is still
+     * worth keeping: only a refused login sends the user back to a computer.
+     */
+    val loginUnusable: Boolean
+        get() = loginRefused || signInCode == 401 || signInCode == 403
+
+    /** HTTP status of the last SignInGaia call (0 = not reached), for log lines. */
+    val lastSignInHttpCode: Int get() = signInCode
+
+    @Volatile private var loginRefused = false
+
     /** Cancel an in-progress pairing handshake (no-op if not yet started or
      *  already done). The blocking [run] returns false shortly after. */
     fun cancel() {
@@ -75,6 +92,7 @@ class GMGaiaClient(context: Context) {
         val t0 = System.currentTimeMillis()
         configCode = 0
         signInCode = 0
+        loginRefused = false
         val ok = runInner(onEmoji, onSecuring)
         // ONE line per attempt, so a capture with several retries reads as a
         // table instead of interleaved blocks. The 2026-08-14 report took four
@@ -99,6 +117,7 @@ class GMGaiaClient(context: Context) {
         val cookies = HashMap(store.loadCookies())
         if (!GMCookieAuth.hasRequiredCookies(cookies)) {
             Log.w(TAG, "run: missing required cookies; have=${cookies.keys.sorted()}")
+            loginRefused = true
             lastError = "The Google login was incomplete (missing cookies: " +
                 "${GMCookieAuth.REQUIRED_COOKIES.filter { cookies[it].isNullOrBlank() }}). " +
                 "On the computer, finish signing in at messages.google.com, then re-generate the code and rescan."
@@ -243,6 +262,9 @@ class GMGaiaClient(context: Context) {
             // Two different failures, two different instructions. A rejection means the
             // login itself is dead, so "wait a minute" is both wrong and slower than the
             // truth; a rate limit or an unexplained empty mint really may clear.
+            if (GMCookieRotation.lastHttpCode == 401 || GMCookieRotation.lastHttpCode == 403) {
+                loginRefused = true
+            }
             lastError = if (GMCookieRotation.lastHttpCode == 401 || GMCookieRotation.lastHttpCode == 403) {
                 "Google rejected this login. On the computer, sign in again" +
                     ", then rescan the code."

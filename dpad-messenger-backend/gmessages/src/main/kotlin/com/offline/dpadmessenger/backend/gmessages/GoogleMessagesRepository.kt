@@ -141,6 +141,178 @@ object GoogleMessagesRepository {
         revoked
     }
 
+    /** What [repairFromStoredLogin] ended with. */
+    sealed interface RepairOutcome {
+        /** Paired again from the stored login. The next [createIfPaired] builds the
+         *  new session. */
+        data object Paired : RepairOutcome
+
+        /** Google refused the stored login itself, so an emoji cannot help. The
+         *  caller falls back to the full sign-in (today's re-link). */
+        data class LoginUnusable(val detail: String?) : RepairOutcome
+
+        /** Anything else — the phone did not answer, the emoji was declined or did
+         *  not match, error 3/32, no network, or the user backed out. The login is
+         *  kept, so the user can try again. */
+        data class Failed(val message: String?, val canceled: Boolean) : RepairOutcome
+    }
+
+    @Volatile private var repairClient: GMGaiaClient? = null
+    @Volatile private var repairCanceled = false
+
+    /** True while [repairFromStoredLogin] is waiting on Google or the emoji. */
+    val repairInProgress: Boolean get() = repairClient != null
+
+    /** Stop an in-flight [repairFromStoredLogin] (user left the screen or chose to
+     *  sign in on a computer). It returns [RepairOutcome.Failed] with canceled=true. */
+    fun cancelRepair(why: String) {
+        val client = repairClient ?: return
+        repairCanceled = true
+        Log.w(SESSION_TAG, "REPAIR: cancel requested ($why)")
+        client.cancel()
+    }
+
+    /**
+     * Emoji-only re-link: re-pair with the user's phone from the Google login this
+     * device already holds, instead of wiping it and sending the user to a computer.
+     *
+     * For [AuthFailureReason.UNPAIRED] only — the case where the pairing is gone but
+     * the cookies still work (the re-link log line says so in as many words). Mirrors
+     * mautrix-gmessages' re-pair (`AuthData.CopyForRepair`, v26.10).
+     *
+     * Order: revoke the old pairing (best effort, as today) → stop the session,
+     * messages kept → drop the pairing but keep the login
+     * ([GoogleMessagesAccountStore.clearPairingKeepLogin]) → run the normal
+     * [GMGaiaClient] pairing, which reads the stored cookies and shows an emoji.
+     * Runs under [NonCancellable] for the same reason [unpairAndTearDown] does; the
+     * blocking emoji wait itself is ended with [cancelRepair].
+     *
+     * Every step logs under `GMSession` with a `REPAIR` prefix (that tag is in the
+     * launcher's rolling-logcat allow-list at DEBUG), ending in exactly one
+     * `REPAIR RESULT=` line, so a submitted log shows whether it worked and where it
+     * stopped:
+     *   adb logcat | grep "REPAIR"
+     */
+    suspend fun repairFromStoredLogin(
+        context: Context,
+        store: GoogleMessagesAccountStore,
+        trigger: String,
+        onEmoji: (String) -> Unit,
+        onSecuring: (Long) -> Unit,
+    ): RepairOutcome = withContext(Dispatchers.IO + NonCancellable) {
+        val t0 = System.currentTimeMillis()
+        fun elapsed() = "${(System.currentTimeMillis() - t0) / 100 / 10.0}s"
+        val cookies = store.loadCookies()
+        Log.w(
+            SESSION_TAG,
+            "REPAIR: start trigger=$trigger — emoji-only re-link from the stored Google login " +
+                "(cookies=${cookies.size} has1PSIDTS=${!cookies["__Secure-1PSIDTS"].isNullOrBlank()} " +
+                "cookieAge=${store.cookiesAgeMs()?.let { "${it / 1000}s" } ?: "unknown"} " +
+                "linkAge=${store.daysSinceLink() ?: -1}d " +
+                "hadAttemptId=${store.loadGaiaPairingAttemptId() != null} " +
+                "liveSession=${instance is GoogleMessagesMessageRepository})",
+        )
+        if (!GMCookieAuth.hasRequiredCookies(cookies)) {
+            Log.w(
+                SESSION_TAG,
+                "REPAIR RESULT=LOGIN_UNUSABLE elapsed=${elapsed()} — no complete stored login " +
+                    "(have=${cookies.keys.sorted()}); nothing touched, falling back to full sign-in",
+            )
+            return@withContext RepairOutcome.LoginUnusable("no stored login")
+        }
+
+        // 1/4 — revoke the old pairing. Same best-effort call the full re-link makes;
+        // on a real unpair it is usually already gone, and either way the new pairing
+        // must not sit beside a stale entry in the phone's Device pairing list.
+        val revoked = runCatching {
+            (instance as? GoogleMessagesMessageRepository)?.unpairRemote() ?: false
+        }.getOrElse {
+            Log.w(SESSION_TAG, "REPAIR: revoke threw — continuing", it)
+            false
+        }
+        Log.i(SESSION_TAG, "REPAIR: step 1/4 revoke old pairing → revoked=$revoked")
+
+        // 2/4 — stop the old session, keeping the message history.
+        shutdown(clearMessages = false)
+        Log.i(SESSION_TAG, "REPAIR: step 2/4 old session stopped (messages kept)")
+
+        // 3/4 — drop the pairing, keep the login.
+        val kept = store.clearPairingKeepLogin()
+        Log.i(
+            SESSION_TAG,
+            "REPAIR: step 3/4 pairing cleared, login kept — cookies=${kept.size} names=$kept " +
+                "isPaired=${store.isPaired()} hasCookies=${store.hasCookies()}",
+        )
+
+        // 4/4 — pair again from the stored cookies. GMGaiaClient logs its own
+        // GMGaia / GMGaiaPair / GMPairResult lines inside this.
+        repairCanceled = false
+        val client = GMGaiaClient(context)
+        repairClient = client
+        Log.i(SESSION_TAG, "REPAIR: step 4/4 pairing from the stored login (SignInGaia → emoji)")
+        var emojiShown = false
+        val ok = try {
+            client.run(
+                onEmoji = { emoji ->
+                    emojiShown = true
+                    Log.w(
+                        SESSION_TAG,
+                        "REPAIR: emoji shown after ${elapsed()} — waiting for the user to tap it " +
+                            "in Google Messages on their phone (SignInGaia accepted the stored " +
+                            "login: HTTP ${client.lastSignInHttpCode})",
+                    )
+                    onEmoji(emoji)
+                },
+                onSecuring = { waitMs ->
+                    Log.i(SESSION_TAG, "REPAIR: waiting ${waitMs / 1000}s on Google's rate limit")
+                    onSecuring(waitMs)
+                },
+            )
+        } catch (t: Throwable) {
+            Log.e(SESSION_TAG, "REPAIR: pairing threw", t)
+            false
+        } finally {
+            repairClient = null
+        }
+
+        val summary = "elapsed=${elapsed()} signIn=${client.lastSignInHttpCode} " +
+            "emojiShown=$emojiShown loginUnusable=${client.loginUnusable}"
+        when {
+            ok -> {
+                Log.w(
+                    SESSION_TAG,
+                    "REPAIR RESULT=PAIRED $summary — emoji-only re-link worked, no computer " +
+                        "needed; the new session starts next",
+                )
+                RepairOutcome.Paired
+            }
+            repairCanceled -> {
+                Log.w(
+                    SESSION_TAG,
+                    "REPAIR RESULT=CANCELED $summary — user left or chose a computer; " +
+                        "login kept (hasCookies=${store.hasCookies()})",
+                )
+                RepairOutcome.Failed(message = null, canceled = true)
+            }
+            client.loginUnusable -> {
+                Log.w(
+                    SESSION_TAG,
+                    "REPAIR RESULT=LOGIN_UNUSABLE $summary — Google refused the stored login " +
+                        "(${client.lastError}); falling back to full sign-in",
+                )
+                RepairOutcome.LoginUnusable(client.lastError)
+            }
+            else -> {
+                Log.w(
+                    SESSION_TAG,
+                    "REPAIR RESULT=FAILED $summary reason=${client.lastError ?: "-"} — " +
+                        "login kept, user can retry",
+                )
+                RepairOutcome.Failed(message = client.lastError, canceled = false)
+            }
+        }
+    }
+
     private val _teardowns = MutableStateFlow(0)
 
     /**
