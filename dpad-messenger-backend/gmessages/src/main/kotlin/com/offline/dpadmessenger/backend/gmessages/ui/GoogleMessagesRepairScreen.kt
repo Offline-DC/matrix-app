@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -51,8 +52,12 @@ fun GoogleMessagesRepairScreen(
     onUseComputer: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    // Focus goes to "Try again" only once something failed. While reconnecting or
+    // showing the emoji nothing is focused on purpose: a reflex OK press must not
+    // abandon the re-link. D-pad down still reaches the computer option.
     val primaryFocus = remember { FocusRequester() }
-    LaunchedEffect(state is RepairUiState.Failed) { runCatching { primaryFocus.requestFocus() } }
+    val failed = state is RepairUiState.Failed
+    LaunchedEffect(failed) { if (failed) runCatching { primaryFocus.requestFocus() } }
 
     val (title, body) = when (state) {
         RepairUiState.Working -> Pair(
@@ -82,6 +87,9 @@ fun GoogleMessagesRepairScreen(
         contentAlignment = Alignment.Center,
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            if (state is RepairUiState.Working || state is RepairUiState.Securing) {
+                CircularProgressIndicator(modifier = Modifier.padding(bottom = 16.dp))
+            }
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleMedium,
@@ -121,7 +129,7 @@ fun GoogleMessagesRepairScreen(
                     label = "Sign in on a computer instead",
                     primary = false,
                     onClick = onUseComputer,
-                    modifier = Modifier.padding(top = 20.dp).focusRequester(primaryFocus),
+                    modifier = Modifier.padding(top = 20.dp),
                 )
             }
         }
