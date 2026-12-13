@@ -223,7 +223,31 @@ fun GoogleMessagesApp(
         // "REPAIR RESULT=PAIRED"). AND-ing with the current flow's own value fixes
         // both: a fresh session's flow is false from the first frame.
         val authExpiredCollected by authExpiredFlow.collectAsState()
-        val authExpired = authExpiredCollected && authExpiredFlow.value
+        val authExpiredNow = authExpiredFlow.value
+        val authExpired = authExpiredCollected && authExpiredNow
+        if (authExpiredCollected && !authExpiredNow) {
+            // The exact case the flash came from. Logged so a beta log proves the
+            // guard fired instead of the reconnect page.
+            android.util.Log.w(
+                "GMSession",
+                "REPAIR-UI: stale authExpired=true from the previous session ignored — " +
+                    "current session says false, reconnect page NOT shown " +
+                    "(generation=$sessionGeneration)",
+            )
+        }
+        // One line per new session generation, from the first frame that session is
+        // drawn: what the reconnect-page decision saw. After an emoji re-link this
+        // must read authExpired=false.
+        LaunchedEffect(sessionGeneration) {
+            if (sessionGeneration > 0) {
+                android.util.Log.w(
+                    "GMSession",
+                    "REPAIR-UI: first frame of generation=$sessionGeneration — " +
+                        "authExpired=$authExpired (collected=$authExpiredCollected " +
+                        "currentSession=$authExpiredNow)",
+                )
+            }
+        }
         val authExpiredReasonFlow = remember(sessionGeneration) {
             GoogleMessagesRepository.authExpiredReasonFlow()
                 ?: kotlinx.coroutines.flow.MutableStateFlow<AuthFailureReason?>(null)
@@ -500,7 +524,8 @@ fun GoogleMessagesApp(
             LaunchedEffect(Unit) {
                 android.util.Log.w(
                     "GMSession",
-                    "reconnect page shown (reason=$authExpiredReason generation=$sessionGeneration)",
+                    "reconnect page shown (reason=$authExpiredReason generation=$sessionGeneration " +
+                        "collected=$authExpiredCollected currentSession=$authExpiredNow)",
                 )
                 GoogleMessagesNotifier.onReconnectPageShown(context)
             }

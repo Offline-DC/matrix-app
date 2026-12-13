@@ -157,6 +157,11 @@ object GoogleMessagesRepository {
         data class Failed(val message: String?, val canceled: Boolean) : RepairOutcome
     }
 
+    /** Which revision of the emoji re-link is running, printed on every
+     *  `REPAIR: start` line so a beta log shows whether a build has a given fix.
+     *  Bump it with each change to the re-link. */
+    private const val REPAIR_BUILD = "3-flash-guard"
+
     @Volatile private var repairClient: GMGaiaClient? = null
     @Volatile private var repairCanceled = false
 
@@ -205,7 +210,7 @@ object GoogleMessagesRepository {
         val cookies = store.loadCookies()
         Log.w(
             SESSION_TAG,
-            "REPAIR: start trigger=$trigger — emoji-only re-link from the stored Google login " +
+            "REPAIR: start trigger=$trigger build=$REPAIR_BUILD — emoji-only re-link from the stored Google login " +
                 "(cookies=${cookies.size} has1PSIDTS=${!cookies["__Secure-1PSIDTS"].isNullOrBlank()} " +
                 "cookieAge=${store.cookiesAgeMs()?.let { "${it / 1000}s" } ?: "unknown"} " +
                 "linkAge=${store.daysSinceLink() ?: -1}d " +
