@@ -54,9 +54,10 @@ fun GoogleMessagesReconnectScreen(
         )
         AuthFailureReason.UNPAIRED -> Pair(
             "This phone was unlinked",
-            "Your phone no longer lists this device under Messages > Settings > " +
-                "Device pairing, so texts stopped syncing. Press Re-link and sign in " +
-                "again to reconnect — refreshing on its own won't fix this one.",
+            "Your phone stopped answering this device, so texts stopped syncing. " +
+                "Press Re-link, then tap the matching emoji in Google Messages on your " +
+                "phone. If your Google login has expired too, you'll sign in again on a " +
+                "computer.",
         )
         AuthFailureReason.NETWORK -> Pair(
             "No connection",

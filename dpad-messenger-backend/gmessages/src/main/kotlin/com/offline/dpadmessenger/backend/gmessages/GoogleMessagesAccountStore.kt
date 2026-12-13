@@ -377,6 +377,50 @@ class GoogleMessagesAccountStore(context: Context) {
         }
     }
 
+    /**
+     * Drop the PAIRING but keep the Google LOGIN, for an emoji-only re-link.
+     *
+     * A Google-account link has two halves that fail separately: the cookies (the
+     * login, held here) and the pairing with the user's Android phone (the token,
+     * session keys, device identities and dest registration below). When the phone
+     * drops the pairing but the cookies still work, a new pairing can be made from
+     * the stored cookies with just an emoji tap — mautrix-gmessages does exactly this
+     * (`AuthData.CopyForRepair`, re-pair since v26.10). [clear] would throw the
+     * cookies away and send the user back to a computer.
+     *
+     * Kept: the cookies and their saved-at stamp, the web-device id (so the re-pair
+     * reuses the same `messages-web-*` registration instead of adding a ghost entry),
+     * and the cookie-rotation floor (it belongs to the cookies, which stay).
+     * Removed: everything [load] reads, the GAIA session marker, dest registration,
+     * pairing-attempt id, link timestamp and own registration id — all re-written by
+     * the next successful pairing.
+     *
+     * @return the names of the cookies kept, for the caller's log line.
+     */
+    fun clearPairingKeepLogin(): List<String> {
+        prefs.edit()
+            .remove(KEY_SCHEMA_VERSION)
+            .remove(KEY_TACHYON_AUTH)
+            .remove(KEY_TOKEN_TTL)
+            .remove(KEY_TOKEN_ISSUED_AT)
+            .remove(KEY_BROWSER_USER_ID)
+            .remove(KEY_BROWSER_SOURCE_ID)
+            .remove(KEY_BROWSER_NETWORK)
+            .remove(KEY_MOBILE_USER_ID)
+            .remove(KEY_MOBILE_SOURCE_ID)
+            .remove(KEY_MOBILE_NETWORK)
+            .remove(KEY_ECDSA_PRIV)
+            .remove(KEY_AES)
+            .remove(KEY_HMAC)
+            .remove(KEY_GAIA_MODE)
+            .remove(KEY_GAIA_DEST_REG)
+            .remove(KEY_GAIA_PAIRING_ATTEMPT)
+            .remove(KEY_LINK_TS)
+            .remove(KEY_OWN_REG_ID)
+            .commit() // synchronous: the re-pair reads the store right after this
+        return loadCookies().keys.sorted()
+    }
+
     private fun encode(b: ByteArray) = Base64.encodeToString(b, Base64.NO_WRAP)
     private fun decode(s: String) = Base64.decode(s, Base64.NO_WRAP)
 
