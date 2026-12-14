@@ -133,6 +133,20 @@ object GoogleMessagesConfig {
     var unpairDetectionEnabled: Boolean = true
 
     /**
+     * On an UNPAIRED re-link, re-pair from the stored Google login with one emoji tap
+     * ([GoogleMessagesRepository.repairFromStoredLogin]) before wiping anything.
+     *
+     * Added 12 Dec 2026. Before it, every UNPAIRED re-link wiped the login and sent
+     * the user back to dumb.co/signin on a computer, even though the re-link log line
+     * itself says the credentials are fine. mautrix-gmessages re-pairs from stored
+     * cookies the same way (v26.10, `AuthData.CopyForRepair`). Every step logs under
+     * `GMSession` with a `REPAIR` prefix and ends in one `REPAIR RESULT=` line.
+     *
+     * Kill switch: false restores the old wipe-and-sign-in-again behaviour.
+     */
+    var emojiOnlyRelinkEnabled: Boolean = true
+
+    /**
      * Run the positive device-list probe ([GMDeviceListProbe]) — a `SignInGaia` mode-1
      * call that asks GOOGLE whether our registration is still on the account, with no
      * involvement from the paired phone.

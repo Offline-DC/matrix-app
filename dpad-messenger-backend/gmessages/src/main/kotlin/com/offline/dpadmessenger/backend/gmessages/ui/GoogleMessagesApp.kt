@@ -202,17 +202,53 @@ fun GoogleMessagesApp(
         // total, shared with the session DumbDownApp starts at launch. It
         // keeps running (and notifying) after this UI closes because the
         // launcher process is long-lived; no foreground service needed.
-        val repository = remember { GoogleMessagesRepository.create(context) }
+        // Bumped when an emoji-only re-link pairs again, so the session is rebuilt
+        // from the new pairing (the old one was shut down by the repair).
+        var sessionGeneration by remember { mutableStateOf(0) }
+        val repository = remember(sessionGeneration) { GoogleMessagesRepository.create(context) }
 
         // The phone link can die (session token rejected and not refreshable).
         // When it does, swap the chat for a reconnect prompt so the user can
         // re-link in-app instead of silently failing to send.
-        val authExpiredFlow = remember {
+        val authExpiredFlow = remember(sessionGeneration) {
             GoogleMessagesRepository.authExpiredFlow()
                 ?: kotlinx.coroutines.flow.MutableStateFlow(false)
         }
-        val authExpired by authExpiredFlow.collectAsState()
-        val authExpiredReasonFlow = remember {
+        // collectAsState() keeps its last value for a frame when the flow it watches is
+        // swapped (produceState remembers its state without a key). Right after an
+        // emoji re-link swaps in the new session it still read the OLD session's
+        // `true`, so the reconnect page flashed up after the emoji — and showing it
+        // also suppressed the link-broken notification for the NEW session's next
+        // real unpair (13 Dec beta log: "re-link page shown" 0.5s after
+        // "REPAIR RESULT=PAIRED"). AND-ing with the current flow's own value fixes
+        // both: a fresh session's flow is false from the first frame.
+        val authExpiredCollected by authExpiredFlow.collectAsState()
+        val authExpiredNow = authExpiredFlow.value
+        val authExpired = authExpiredCollected && authExpiredNow
+        if (authExpiredCollected && !authExpiredNow) {
+            // The exact case the flash came from. Logged so a beta log proves the
+            // guard fired instead of the reconnect page.
+            android.util.Log.w(
+                "GMSession",
+                "REPAIR-UI: stale authExpired=true from the previous session ignored — " +
+                    "current session says false, reconnect page NOT shown " +
+                    "(generation=$sessionGeneration)",
+            )
+        }
+        // One line per new session generation, from the first frame that session is
+        // drawn: what the reconnect-page decision saw. After an emoji re-link this
+        // must read authExpired=false.
+        LaunchedEffect(sessionGeneration) {
+            if (sessionGeneration > 0) {
+                android.util.Log.w(
+                    "GMSession",
+                    "REPAIR-UI: first frame of generation=$sessionGeneration — " +
+                        "authExpired=$authExpired (collected=$authExpiredCollected " +
+                        "currentSession=$authExpiredNow)",
+                )
+            }
+        }
+        val authExpiredReasonFlow = remember(sessionGeneration) {
             GoogleMessagesRepository.authExpiredReasonFlow()
                 ?: kotlinx.coroutines.flow.MutableStateFlow<AuthFailureReason?>(null)
         }
@@ -310,6 +346,65 @@ fun GoogleMessagesApp(
             }
         }
 
+        // Emoji-only re-link (see GoogleMessagesRepository.repairFromStoredLogin).
+        // Non-null while it runs or after it failed; replaces the reconnect page.
+        var repairState by remember { mutableStateOf<RepairUiState?>(null) }
+        // Set when the user picks the computer sign-in while the pairing thread is
+        // still running: the wipe waits for that thread to stop, so a pairing that
+        // finishes at the last moment cannot write into a store being cleared.
+        var computerAfterCancel by remember { mutableStateOf(false) }
+        val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+        // The full sign-in: revoke, tear down, wipe the login, back to the computer
+        // flow. What every UNPAIRED re-link did before the emoji-only re-link.
+        fun fullSignIn(why: String) {
+            android.util.Log.w("GMSession", "REPAIR: falling back to full sign-in ($why)")
+            repairState = null
+            relinkScope.launch {
+                GoogleMessagesRepository.unpairAndTearDown(store, clearMessages = false)
+                paired = false
+            }
+        }
+
+        fun startRepair(trigger: String) {
+            if (GoogleMessagesRepository.repairInProgress) {
+                android.util.Log.w("GMSession", "REPAIR: already running — ignoring $trigger")
+                return
+            }
+            repairState = RepairUiState.Working
+            relinkScope.launch {
+                val outcome = GoogleMessagesRepository.repairFromStoredLogin(
+                    context = context,
+                    store = store,
+                    trigger = trigger,
+                    onEmoji = { e -> mainHandler.post { repairState = RepairUiState.Emoji(e) } },
+                    onSecuring = { ms -> mainHandler.post { repairState = RepairUiState.Securing(ms) } },
+                )
+                when (outcome) {
+                    GoogleMessagesRepository.RepairOutcome.Paired -> {
+                        repairState = null
+                        sessionGeneration += 1
+                        android.util.Log.w(
+                            "GMSession",
+                            "REPAIR: new session started (generation=$sessionGeneration " +
+                                "isPaired=${store.isPaired()})",
+                        )
+                    }
+                    is GoogleMessagesRepository.RepairOutcome.LoginUnusable ->
+                        fullSignIn("stored login refused: ${outcome.detail}")
+                    is GoogleMessagesRepository.RepairOutcome.Failed -> when {
+                        computerAfterCancel -> {
+                            computerAfterCancel = false
+                            fullSignIn("user chose computer sign-in")
+                        }
+                        // Canceled because the screen was left: nothing to show.
+                        outcome.canceled -> repairState = null
+                        else -> repairState = RepairUiState.Failed(outcome.message)
+                    }
+                }
+            }
+        }
+
         val relink: () -> Unit = {
             relinkScope.launch {
                 if (GoogleMessagesRepository.reauth()) return@launch
@@ -325,6 +420,19 @@ fun GoogleMessagesApp(
                         "GMSession",
                         "re-link: couldn't reach Google — keeping stored credentials, NOT wiping",
                     )
+                    return@launch
+                }
+                // The pairing is gone but the login still works: re-pair from the
+                // stored login with one emoji tap instead of wiping it.
+                if (reason == AuthFailureReason.UNPAIRED &&
+                    GoogleMessagesConfig.emojiOnlyRelinkEnabled && store.hasCookies()
+                ) {
+                    android.util.Log.w(
+                        "GMSession",
+                        "re-link: this device is UNPAIRED and the stored login is present — " +
+                            "trying the emoji-only re-link (REPAIR) before any wipe",
+                    )
+                    startRepair("relink-unpaired")
                     return@launch
                 }
                 android.util.Log.w(
@@ -378,11 +486,49 @@ fun GoogleMessagesApp(
         // and the day-13 re-link banner. Plain (not remembered) so it advances
         // across recompositions / resumes.
         val linkAgeDays: Int? = store.daysSinceLink()
+        val repair = repairState
+        if (repair != null) {
+            // Leaving this screen mid-pair (Back, Home) must not leave the pairing
+            // thread waiting for an emoji forever. The login stays stored, so the
+            // next open lands on the normal sign-in screen at worst.
+            DisposableEffect(Unit) {
+                onDispose {
+                    if (GoogleMessagesRepository.repairInProgress) {
+                        GoogleMessagesRepository.cancelRepair("repair screen left")
+                    }
+                }
+            }
+            GoogleMessagesRepairScreen(
+                state = repair,
+                onRetry = {
+                    android.util.Log.w("GMSession", "REPAIR: user pressed Try again")
+                    startRepair("retry")
+                },
+                onUseComputer = {
+                    android.util.Log.w("GMSession", "REPAIR: user chose to sign in on a computer")
+                    if (GoogleMessagesRepository.repairInProgress) {
+                        computerAfterCancel = true
+                        GoogleMessagesRepository.cancelRepair("user chose computer sign-in")
+                    } else {
+                        fullSignIn("user chose computer sign-in")
+                    }
+                },
+                modifier = modifier,
+            )
+            return
+        }
         if (authExpired) {
             // The page IS the alert now: take the "Texts aren't syncing" notification
             // down as soon as it is on screen, and stop it being re-posted. Keyed on
             // Unit so it fires once per entry into this branch, not per recomposition.
-            LaunchedEffect(Unit) { GoogleMessagesNotifier.onReconnectPageShown(context) }
+            LaunchedEffect(Unit) {
+                android.util.Log.w(
+                    "GMSession",
+                    "reconnect page shown (reason=$authExpiredReason generation=$sessionGeneration " +
+                        "collected=$authExpiredCollected currentSession=$authExpiredNow)",
+                )
+                GoogleMessagesNotifier.onReconnectPageShown(context)
+            }
             GoogleMessagesReconnectScreen(
                 onRelink = relink,
                 reason = authExpiredReason,
