@@ -39,6 +39,14 @@ import com.offline.dpadmessenger.focus.onDpadAction
 fun SignalReconnectScreen(
     onRelink: () -> Unit,
     modifier: Modifier = Modifier,
+    /**
+     * True when this phone was the account's primary (it registered the number
+     * itself). Then "unlinked from your phone" would be false twice over —
+     * there is no other phone, and a primary cannot be unlinked. What happened
+     * is that the number was registered with Signal somewhere else, and the
+     * action re-registers rather than re-links.
+     */
+    wasPrimary: Boolean = false,
 ) {
     val relinkFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { relinkFocus.requestFocus() } }
@@ -65,8 +73,13 @@ fun SignalReconnectScreen(
                 modifier = Modifier.padding(top = 16.dp),
             )
             Text(
-                text = "This device was unlinked from your phone, so your " +
-                    "messages didn't send. Log out and re-link to keep texting.",
+                text = if (wasPrimary) {
+                    "Your number was set up with Signal on another phone, so " +
+                        "your messages didn't send. Set it up here again to keep texting."
+                } else {
+                    "This device was unlinked from your phone, so your " +
+                        "messages didn't send. Log out and re-link to keep texting."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -88,7 +101,7 @@ fun SignalReconnectScreen(
                     .padding(horizontal = 24.dp, vertical = 12.dp),
             ) {
                 Text(
-                    text = "Log out & re-link",
+                    text = if (wasPrimary) "Set up again" else "Log out & re-link",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onPrimary,
                 )

@@ -35,6 +35,13 @@ android {
     }
     buildFeatures { compose = true }
 
+    // This module's first unit tests (the primary-device registration and
+    // linking code). `isReturnDefaultValues` so a stray android.util.Log call
+    // in code under test is a no-op instead of "Method d not mocked" — the
+    // classes these tests cover avoid android.* on purpose, but the proto and
+    // account types they touch live next to ones that do not.
+    testOptions { unitTests.isReturnDefaultValues = true }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -138,6 +145,17 @@ dependencies {
 
     // ZXing (pure-Java core) to ENCODE the provisioning QR for the link screen.
     implementation("com.google.zxing:core:3.5.3")
+
+    testImplementation("junit:junit:4.13.2")
+    // A real local HTTP server, so the tests assert on the bytes this module
+    // puts on the wire rather than on a mock of its own HTTP layer.
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3")
+    // libsignal-android carries native code for Android ABIs only. The same
+    // release's libsignal-client jar carries the desktop natives, which is
+    // what lets key generation and the provisioning cipher run on the build
+    // machine. Same version as the api() line above — keep them in step.
+    testImplementation("org.signal:libsignal-client:0.93.2")
 
     // Required by libsignal-android.
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")

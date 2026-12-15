@@ -1,5 +1,6 @@
 package com.offline.dpadmessenger.backend.signal
 
+import org.signal.libsignal.protocol.ecc.ECKeyPair
 import org.signal.libsignal.protocol.ecc.ECPrivateKey
 import org.signal.libsignal.protocol.ecc.ECPublicKey
 import org.signal.libsignal.protocol.kdf.HKDF
@@ -79,9 +80,43 @@ class ProvisioningCipher(private val ourPrivate: ECPrivateKey) {
     }
 
     companion object {
+        /**
+         * The other half of [decrypt]: what a PRIMARY does to hand its account
+         * keys to a device it is linking. Returns the two fields of a
+         * `ProvisionEnvelope` — a fresh ephemeral public key and the sealed body.
+         *
+         * Same construction, run the other way: ECDH between a throwaway key
+         * pair and the public key the new device put in its QR, HKDF to an AES
+         * key and a MAC key, AES-CBC, then HMAC over version ‖ IV ‖ ciphertext.
+         * Signal-Android gets this from libsignal's
+         * `Provisioning.encryptProvisionMessage`; it is spelled out here so the
+         * pair can be tested against each other — [decrypt] has been run against
+         * real Signal primaries on a phone, so a round trip through it is the
+         * strongest check available for this side without a second device.
+         */
+        fun encrypt(theirPublicKey: ECPublicKey, plaintext: ByteArray): Sealed {
+            val ephemeral = ECKeyPair.generate()
+            val sharedSecret = ephemeral.privateKey.calculateAgreement(theirPublicKey)
+            val derived = HKDF.deriveSecrets(sharedSecret, INFO_BYTES, 64)
+            val aesKey = derived.copyOfRange(0, 32)
+            val macKey = derived.copyOfRange(32, 64)
+
+            val iv = ByteArray(IV_LEN).also { java.security.SecureRandom().nextBytes(it) }
+            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(aesKey, "AES"), IvParameterSpec(iv))
+            val payload = byteArrayOf(VERSION) + iv + cipher.doFinal(plaintext)
+
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(macKey, "HmacSHA256"))
+            return Sealed(ephemeral.publicKey.serialize(), payload + mac.doFinal(payload))
+        }
+
         private const val VERSION: Byte = 0x01
         private const val IV_LEN = 16
         private const val MAC_LEN = 32
         private val INFO_BYTES = "TextSecure Provisioning Message".toByteArray()
     }
 }
+
+/** The two fields of a `ProvisionEnvelope`, as produced by [ProvisioningCipher.encrypt]. */
+class Sealed(val ephemeralPublicKey: ByteArray, val body: ByteArray)

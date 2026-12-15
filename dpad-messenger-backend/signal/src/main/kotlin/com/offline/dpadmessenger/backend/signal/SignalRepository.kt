@@ -84,6 +84,43 @@ object SignalRepository {
             runCatching { SignalStorageService(account, api, repo).sync() }
                 .onFailure { Log.w(TAG, "storage sync failed", it) }
         }
+
+        // Keep the server stocked with one-time pre-keys. This runs once each
+        // time the repository is built (process start, or after a re-link),
+        // not on every socket reconnect — plenty, since 100 keys last a long
+        // time, but a launcher process that lives for weeks checks only once. See SignalPreKeyMaintainer for why nothing did
+        // this before and why it now runs for linked devices too.
+        scope.launch {
+            runCatching {
+                val prefs = SignalProtocolPrefs(appContext)
+                val topped = SignalPreKeyMaintainer(
+                    SignalRegistrationApi(SignalTrust.buildOkHttp(appContext)),
+                    object : SignalRegistrationClient.PreKeySink {
+                        override fun putSignedPreKey(id: Int, bytes: ByteArray) = prefs.putSignedPreKey(id, bytes)
+                        override fun putKyberPreKey(id: Int, bytes: ByteArray) = prefs.putKyberPreKey(id, bytes)
+                        override fun putPreKey(id: Int, bytes: ByteArray) = prefs.putPreKey(id, bytes)
+                    },
+                ).topUpIfNeeded(account)
+                Log.i(TAG, "pre-key top-up: ${topped ?: "check failed"}")
+
+                // A primary whose profile write failed at registration has no
+                // name and no profile-key commitment until one succeeds.
+                val pendingName = SignalPendingProfile.get(appContext)
+                if (account.isPrimary && pendingName != null) {
+                    val written = SignalRegistrationApi(SignalTrust.buildOkHttp(appContext)).setProfile(
+                        "${account.aci}.${account.deviceId}",
+                        account.password,
+                        SignalPrimary.profileWrite(
+                            account.aci,
+                            java.util.Base64.getDecoder().decode(account.profileKeyBase64),
+                            pendingName,
+                        ),
+                    ) is RegResult.Ok
+                    if (written) SignalPendingProfile.clear(appContext)
+                    Log.i(TAG, "pending profile write: ${if (written) "done" else "still pending"}")
+                }
+            }.onFailure { Log.w(TAG, "pre-key top-up failed", it) }
+        }
         return repo
     }
 

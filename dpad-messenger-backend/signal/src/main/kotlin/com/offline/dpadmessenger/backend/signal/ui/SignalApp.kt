@@ -54,6 +54,14 @@ fun SignalApp(
     modifier: Modifier = Modifier,
     initialRoomId: String? = null,
     initialRoomKey: Any? = null,
+    /**
+     * Changes when the host's answer to [SignalConfig.standalone] may have
+     * changed (the launcher passes whether the warning page has been agreed
+     * to). Without it the answer would be read once per composition, and this
+     * screen lives in a singleTask activity: a user who saw the link QR, went
+     * off to agree to the warning and came back would still be shown the QR.
+     */
+    standaloneKey: Any? = null,
 ) {
     val context = LocalContext.current
     val store = remember { SignalAccountStore(context) }
@@ -123,7 +131,14 @@ fun SignalApp(
         }
         val authExpired by authExpiredFlow.collectAsState()
         if (authExpired) {
-            SignalReconnectScreen(onRelink = logout, modifier = modifier)
+            SignalReconnectScreen(
+                onRelink = logout,
+                modifier = modifier,
+                // A primary whose login is refused was not "unlinked" — nobody
+                // can unlink a primary. Its number was registered on another
+                // phone, and the way back is to register again, not to scan.
+                wasPrimary = remember { store.load()?.isPrimary == true },
+            )
             return
         }
 
@@ -146,6 +161,26 @@ fun SignalApp(
 
     // Not linked: drive the process-scoped provisioning client and render the
     // link screen. Bumping pairAttempt rebuilds the client for "Try again".
+    // Standalone phone (no smartphone to scan a QR with): register this phone
+    // as the account's primary instead. Read once per composition of the
+    // unlinked state — flipping mid-registration would throw the user's typed
+    // code away — and BEFORE SignalPairing.getOrStart below, which opens a
+    // provisioning socket and would otherwise sit there generating QR codes
+    // nobody is looking at.
+    val standalone = remember(standaloneKey) { com.offline.dpadmessenger.backend.signal.SignalConfig.standalone?.invoke() == true }
+    if (standalone) {
+        SignalRegisterFlow(
+            knownNumber = remember { com.offline.dpadmessenger.backend.signal.SignalConfig.phoneNumber?.invoke() },
+            onRegistered = { account ->
+                store.save(account)
+                linkSession++
+                paired = true
+            },
+            modifier = modifier,
+        )
+        return
+    }
+
     var pairAttempt by remember { mutableStateOf(0) }
     val client = remember(pairAttempt) { SignalPairing.getOrStart(context) }
     val state by client.state.collectAsState()
