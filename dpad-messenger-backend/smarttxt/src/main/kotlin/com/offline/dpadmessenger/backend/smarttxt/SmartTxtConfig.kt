@@ -104,6 +104,18 @@ object SmartTxtConfig {
     var companionSender: SmartTxtCompanionSender? = null
 
     /**
+     * Root, provided by the host (the launcher's root service). Null when the
+     * host has none. See [SmartTxtRootAccess]: everything Smart Txt does as
+     * root goes through this, and Smart Txt runs no `su` or shell itself, with
+     * ONE deliberate exception — the OpenBubbles keystore decrypt
+     * (`OpenBubblesMigrator.decryptObKeystore`) execs a single `su <uid>`,
+     * because only OpenBubbles' own uid can use its AndroidKeyStore key and no
+     * root-service API can borrow another app's keystore identity.
+     */
+    @Volatile
+    var rootAccess: SmartTxtRootAccess? = null
+
+    /**
      * Intent extra key carrying the conversation id when the host messenger
      * Activity is opened from an incoming-message notification. Public so the
      * host (`:app` / the launcher) can read it; the notifier writes it.

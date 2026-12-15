@@ -124,7 +124,8 @@ internal object ObHistoryImporter {
      *
      * @param obDataDir OpenBubbles' package data dir (`/data/data/<pkg>`), i.e. the
      *        PARENT of both `files` and `app_flutter`.
-     * @param copyWithRoot the caller's root-`cat` copy (see `OpenBubblesMigrator.suCopy`);
+     * @param copyWithRoot the caller's root copy through the host's root service
+     *        (see `OpenBubblesMigrator.rootCopy`);
      *        injected rather than re-implemented so there is one root helper, and so
      *        this object stays reachable from a plain JVM test.
      */

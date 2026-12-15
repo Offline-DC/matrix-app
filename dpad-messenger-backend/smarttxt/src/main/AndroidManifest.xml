@@ -26,7 +26,8 @@
          OpenBubblesMigrator.sweepOnLaunch. Without this, getPackageInfo() throws
          NameNotFoundException for OpenBubbles even when it IS installed, and the sweep
          silently concludes there is nothing to retire. Visibility only — it grants no
-         access to OpenBubbles' data; the uninstall itself still goes through su. -->
+         access to OpenBubbles' data; the uninstall itself still needs root, and
+         goes through the host's root service (SmartTxtRootAccess.uninstall). -->
     <queries>
         <package android:name="com.openbubbles.messaging" />
     </queries>

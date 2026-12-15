@@ -1,11 +1,9 @@
 package com.offline.dpadmessenger.backend.smarttxt
 
 import android.util.Log
-import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
 import java.io.FileOutputStream
-import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -21,21 +19,23 @@ import java.util.TimeZone
  * that class is `internal` to the launcher app module and this library module
  * can't depend on it. Two things differ on purpose:
  *
- *  1. **Smart Txt tags only.** The logcat filterspec allow-lists the tags Smart
+ *  1. **Smart Txt tags only.** The tag filter allow-lists the tags Smart
  *     Txt actually emits — the Rust FFI's single `SmartTxtRust` tag plus the
  *     Kotlin `IMsg*` / `RustPush*` / `ObMigrator` tags — and silences everything
- *     else with `*:S`. So the exported bundle is Smart-Txt-only, and support
+ *     else (the `<tag>:V … *:S` filterspec `logcat` used to be given). So the exported bundle is Smart-Txt-only, and support
  *     never has to wade through (or ask the user to turn on) the launcher's
  *     full-device "rolling adb logs". Within that `SmartTxtRust` stream we also
  *     drop rustpush's mutex-lock (`rustpush::util`) and APNs (`rustpush::aps`)
  *     flood — ~95% of Rust lines on a real capture — so the fixed window stays
  *     dense with signal (see [isNoise]).
- *  2. **No root.** Every one of those tags is emitted from *this* process (the
- *     Rust engine runs in-process over JNI; the APNs socket lives in the
- *     launcher process too), so a plain `logcat` — which is limited to the
- *     caller's own UID without root — already sees all of them. Dropping the
- *     `su -c` wrapper the launcher needs (it wants system-wide logs) makes this
- *     work on any device, rooted or not.
+ *  2. **No root, and no process.** Every one of those tags is emitted from
+ *     *this* process (the Rust engine runs in-process over JNI; the APNs socket
+ *     lives in the launcher process too), and logd lets an app read its own
+ *     uid's records without root — so this reads logd's reader socket directly
+ *     as the app itself ([SmartTxtLogdReader]). It used to spawn `logcat`, which
+ *     is only a client of that same socket; the host launcher no longer execs
+ *     any binary, and reading the socket in-process gives the same lines with
+ *     no child process to babysit. Works on any device, rooted or not.
  *
  * Files:
  *
@@ -128,8 +128,8 @@ internal object SmartTxtLogRing {
      * useless for the handle / registration / threading / routing issues this ring
      * exists to catch (a deadlock needs a manual raw-logcat capture instead), and at
      * that volume they'd evict the useful history from the fixed ~5 MB window almost
-     * immediately. The tag prefix is uniform, so we can't drop them at the logcat
-     * filterspec level — we filter here, per line, before they hit the ring.
+     * immediately. The tag prefix is uniform, so we can't drop them at the
+     * tag-filter level — we filter here, per line, before they hit the ring.
      */
     private fun isNoise(line: String): Boolean =
         // NOTE: relaxing this filter does NOT surface rustpush's ResourceManager
@@ -142,10 +142,9 @@ internal object SmartTxtLogRing {
         // message text.)
         // For registration health, prefer the REGSTATE lines and rustpush's own
         // info-level "Reregistering in N seconds", both of which are already captured.
-        // logcat prints "--------- beginning of <buffer>" on stdout every time
-        // it attaches. Harmless but pure noise, and with the respawn marker
-        // above we now record the discontinuity ourselves, in one line that
-        // actually says what it means.
+        // `logcat` printed "--------- beginning of <buffer>" on stdout every time
+        // it attached. The socket reader never produces it, so this clause is now
+        // inert; kept so nothing changes if a reader ever does again.
         line.startsWith("--------- beginning of") ||
         ((line.contains("rustpush::util:") || line.contains("rustpush::aps:")) &&
             // ...but NEVER drop their warnings/errors. `rustpush::aps` is held to Warn
@@ -182,10 +181,8 @@ internal object SmartTxtLogRing {
     @Volatile private var started = false
     @Volatile private var stopped = false
     private var thread: Thread? = null
-    @Volatile private var process: Process? = null
-
     /**
-     * How many times the logcat subprocess died and we respawned it, and the
+     * How many times the log reader's logd connection died and we reconnected, and the
      * total time we spent with no reader attached.
      *
      * Each respawn is a HOLE in the capture: logd keeps producing while nothing
@@ -207,11 +204,11 @@ internal object SmartTxtLogRing {
      * written as the FIRST line of `current.log` by [runTailLoop].
      *
      * WHY THIS IS NOT A `Log.i` CALL. It would have to survive the same race it exists to
-     * document: the ring's logcat reader attaches a beat after the process starts, so
+     * document: the ring's log reader attaches a beat after the process starts, so
      * anything logged at startup lands in the gap and never reaches the file. (That is
      * exactly why `reconcile:` and `REGSTATE` have never appeared in ANY captured bundle.)
      * Writing straight into `current.log` — the same mechanism as the respawn marker —
-     * bypasses logcat entirely, so it cannot be lost to a respawn and is guaranteed to be
+     * bypasses logd entirely, so it cannot be lost to a respawn and is guaranteed to be
      * line 1. It also means it does not depend on [TAGS] allow-listing this class's tag,
      * which it does not.
      *
@@ -269,31 +266,39 @@ internal object SmartTxtLogRing {
     private var lastFlushMs = 0L
 
     /**
-     * Timestamp prefix ("MM-DD HH:MM:SS.mmm") of the last line written.
+     * Wall-clock time (epoch ms) of the last record written; 0 = none yet.
      *
-     * Plain `logcat` reads logd's buffer from the BEGINNING every time it
-     * attaches. That had two costs, both measured on the 2026-07-31 bundle:
-     * every respawn re-wrote lines this ring already held (51% of the ~10 MB
+     * Plain `logcat` read logd's buffer from the BEGINNING every time it
+     * attached, and so does a reader-socket connection with no start time.
+     * That had two costs, both measured on the 2026-07-31 bundle: every
+     * respawn re-wrote lines this ring already held (51% of the ~10 MB
      * budget was duplicate replay, and segment-pre-…202255.log was 99%
      * identical to current.log), and — worse for diagnosis — output from a
      * PREVIOUS app build reappeared inside the current run's file, which is
      * exactly how a bundle came to look like it predated an update it
      * actually contained.
      *
-     * Passing this back as `-T` makes each spawn resume where the last one
-     * stopped, which also means a respawn no longer loses the lines produced
-     * during the gap (as long as logd hasn't wrapped). `-T` is inclusive, so
-     * the boundary line can repeat once per respawn — cheap next to replaying
+     * Passing this back as the reader's start time (`start=`, what `logcat
+     * -T` sent) makes each reconnect resume where the last one stopped, which
+     * also means a reconnect no longer loses the lines produced during the
+     * gap (as long as logd hasn't wrapped). The start is inclusive, so the
+     * boundary line can repeat once per reconnect — cheap next to replaying
      * the whole buffer.
+     *
+     * Kept as epoch ms straight from the record header, where it used to be
+     * the "MM-DD HH:MM:SS.mmm" prefix re-parsed out of the written text: the
+     * number is exact (no year or timezone to reconstruct) and the ring's own
+     * marker lines can never become the anchor, because they never pass
+     * through the reader.
      */
-    @Volatile private var lastLineTs: String? = null
+    @Volatile private var lastLineEpochMs: Long = 0L
 
     /**
-     * Consecutive spawns that read ZERO lines while using a `-T` anchor.
+     * Consecutive connections that read ZERO lines while using a start anchor.
      *
-     * Safety net for the anchor itself. If the anchor is ever malformed, or
-     * lands in the future (device clock stepped by an NTP sync, timezone
-     * change), logcat happily starts and then returns nothing — and the
+     * Safety net for the anchor itself. If the anchor ever lands in the
+     * future (device clock stepped by an NTP sync), logd happily accepts the
+     * connection and then returns nothing — and the
      * respawn loop would retry forever with the same bad value, leaving the
      * ring silently dead. Silently dead is the worst possible failure for a
      * diagnostic: it looks exactly like "the app stopped doing anything".
@@ -377,7 +382,7 @@ internal object SmartTxtLogRing {
             try {
                 openCurrentForAppend()
                 if (first) {
-                    // First line of this process's capture, before any logcat output. See
+                    // First line of this process's capture, before any log output. See
                     // [sessionLine] for why this is written directly rather than logged.
                     // Flushed immediately for the same reason the respawn marker is: if
                     // the app then wedges, nothing further arrives to trigger the cadence
@@ -386,11 +391,13 @@ internal object SmartTxtLogRing {
                     sessionLine?.let { writeLine(it); flush() }
                 }
                 if (!first) {
-                    // ONE structured line per respawn, in place of the four
-                    // lines of logcat stderr that used to land here verbatim
-                    // ("Unexpected EOF!" + its three-line explanation). Marks
+                    // ONE structured line per reconnect (it replaced the four
+                    // lines of `logcat` stderr that used to land here verbatim,
+                    // "Unexpected EOF!" + its three-line explanation). Marks
                     // the discontinuity explicitly so a reader can see exactly
-                    // where the capture has holes, and grep/count them.
+                    // where the capture has holes, and grep/count them. The
+                    // wording is unchanged on purpose: SmartTxtLogExporter's
+                    // meta.txt legend tells support to grep for it.
                     respawns++
                     writeLine("--- [ring] logcat reader respawned #$respawns after ${lastGapMs}ms — " +
                         "lines produced during this gap are LOST ---\n")
@@ -406,7 +413,7 @@ internal object SmartTxtLogRing {
                 first = false
                 spawnAndRead()
             } catch (t: Throwable) {
-                Log.w(TAG, "tail subprocess error", t)
+                Log.w(TAG, "log reader error", t)
             }
             if (stopped) break
             lastGapMs = backoffMs
@@ -419,88 +426,64 @@ internal object SmartTxtLogRing {
     }
 
     private fun spawnAndRead() {
-        // `-v threadtime`: wall-clock + pid/tid + tag/priority + message, the
-        // same format the launcher's diagnostics use. Filterspec = our tags at
-        // verbose, everything else silenced.
-        val cmd = ArrayList<String>()
-        cmd.add("logcat"); cmd.add("-v"); cmd.add("threadtime")
         // Resume from the last line we captured rather than replaying logd's
-        // whole buffer — see [lastLineTs]. On the first spawn of a process
-        // there is no last-line anchor yet, so fall back to this process's
-        // start time rather than the buffer head — see [processStartAnchor]
-        // for why taking the buffer as-is is actively harmful.
-        val anchor =
+        // whole buffer — see [lastLineEpochMs]. On the first connection of a
+        // process there is no last-line anchor yet, so fall back to this
+        // process's start time rather than the buffer head — see
+        // [processStartAnchor] for why taking the buffer as-is is actively
+        // harmful.
+        val anchor: Long? =
             if (anchorDisabled) null
-            else lastLineTs ?: runCatching { processStartAnchor() }.getOrNull()
-        anchor?.let { cmd.add("-T"); cmd.add(it) }
-        for (t in SMARTTXT_TAGS) cmd.add("$t:V")
-        cmd.add("*:S")
-        // redirectErrorStream was true, which merged logcat's OWN stderr into
-        // the captured stream — so "logcat: Unexpected EOF!" and its three-line
-        // explanation were written into current.log as if they were log
-        // content, four junk lines per respawn. Keep the streams separate and
-        // drain stderr to Log.w instead, where it belongs.
-        val p = ProcessBuilder(cmd).redirectErrorStream(false).start()
-        process = p
-        Thread({
-            try {
-                BufferedReader(InputStreamReader(p.errorStream)).use { err ->
-                    while (true) {
-                        val l = err.readLine() ?: break
-                        if (l.isNotBlank()) Log.w(TAG, "logcat stderr: $l")
-                    }
-                }
-            } catch (_: Throwable) { /* process gone; nothing to report */ }
-        }, "SmartTxtLogRing-stderr").apply { isDaemon = true; start() }
+            else lastLineEpochMs.takeIf { it > 0L } ?: runCatching { processStartAnchor() }.getOrNull()
+        // Threadtime lines, our tags at every priority, everything else
+        // silenced — what `logcat -v threadtime <tag>:V … *:S` produced.
+        val r = SmartTxtLogdReader(SMARTTXT_TAGS.toSet())
         var linesThisSpawn = 0
-        BufferedReader(InputStreamReader(p.inputStream), BUFFER_BYTES).use { reader ->
-            val spawnStartMs = System.currentTimeMillis()
-            var resetBackoff = true
-            while (!stopped) {
-                val line = reader.readLine() ?: break
-                linesThisSpawn++
-                // Reset the backoff only once this spawn has proved it can STAY
-                // up, not merely produce one line.
-                //
-                // Resetting on the first line meant a reader that emitted
-                // something and then immediately died pinned the interval at
-                // RESPAWN_INITIAL_MS forever — a 1-second respawn loop, burning
-                // CPU on a low-RAM device. That was survivable while respawns
-                // were invisible; now each one writes and flushes a marker
-                // line, so the same loop would also emit ~86k marker lines a
-                // day and evict the real history from the ring. Verified with a
-                // fake logcat that exits after 3 lines: before this, 9 respawns
-                // in 12s, all reporting "after 1000ms".
-                if (resetBackoff && System.currentTimeMillis() - spawnStartMs >= HEALTHY_SPAWN_MS) {
-                    backoffMs = RESPAWN_INITIAL_MS; resetBackoff = false
-                }
-                if (isNoise(line)) {          // drop the rustpush::util/aps flood before it fills the ring
-                    droppedNoiseLines++
-                    continue
-                }
+        val spawnStartMs = System.currentTimeMillis()
+        var resetBackoff = true
+        r.run(anchor ?: 0L) { line, epochMs ->
+            linesThisSpawn++
+            // Reset the backoff only once this connection has proved it can
+            // STAY up, not merely produce one line.
+            //
+            // Resetting on the first line meant a reader that emitted
+            // something and then immediately died pinned the interval at
+            // RESPAWN_INITIAL_MS forever — a 1-second respawn loop, burning
+            // CPU on a low-RAM device. That was survivable while respawns
+            // were invisible; now each one writes and flushes a marker
+            // line, so the same loop would also emit ~86k marker lines a
+            // day and evict the real history from the ring. Verified with a
+            // fake logcat that exits after 3 lines: before this, 9 respawns
+            // in 12s, all reporting "after 1000ms".
+            if (resetBackoff && System.currentTimeMillis() - spawnStartMs >= HEALTHY_SPAWN_MS) {
+                backoffMs = RESPAWN_INITIAL_MS; resetBackoff = false
+            }
+            if (isNoise(line)) {          // drop the rustpush::util/aps flood before it fills the ring
+                droppedNoiseLines++
+            } else {
                 keptLines++
                 // Scrubbed on the way in (emails masked, payload blobs collapsed),
                 // so the ring and every "report" built from it never hold an email
                 // address in full or a message body, whichever tag logged it
                 // (owner, 2026-11-06 / 9 Nov).
                 writeLine(LogSafe.scrub(line) + "\n")
+                lastLineEpochMs = epochMs
             }
+            !stopped
         }
         if (anchor != null && linesThisSpawn == 0) {
             emptySpawns++
             if (emptySpawns >= ANCHOR_FAIL_LIMIT && !anchorDisabled) {
                 anchorDisabled = true
-                Log.w(TAG, "logcat -T anchor '$anchor' produced no output twice — " +
+                Log.w(TAG, "log reader start anchor ${anchor}ms produced no output twice — " +
                     "falling back to an unanchored reader for this process")
-                writeLine("--- [ring] -T anchor produced no output; reading unanchored " +
+                writeLine("--- [ring] start anchor produced no output; reading unanchored " +
                     "(expect replayed lines) ---\n")
                 flush()
             }
         } else if (linesThisSpawn > 0) {
             emptySpawns = 0
         }
-        try { p.destroy() } catch (_: Throwable) {}
-        process = null
     }
 
     // -- File handling ------------------------------------------------------
@@ -545,12 +528,8 @@ internal object SmartTxtLogRing {
         // dies mid-window (at most FLUSH_EVERY_LINES lines or FLUSH_INTERVAL_MS
         // of writes), against a reader fast enough to keep its logd connection.
         // export() calls flush() first, so a user-triggered bundle is complete.
-        // "07-31 16:16:23.395 ..." — the -v threadtime prefix is exactly the
-        // shape `-T` wants. Guard on the shape so the ring's own marker lines
-        // ("--- [ring] …") never become the anchor.
-        if (text.length >= 18 && text[2] == '-' && text[5] == ' ' && text[13] == ':') {
-            lastLineTs = text.substring(0, 18)
-        }
+        // (The reconnect anchor is no longer derived here from the text — see
+        // [lastLineEpochMs].)
         linesSinceFlush++
         val now = System.currentTimeMillis()
         if (linesSinceFlush >= FLUSH_EVERY_LINES || now - lastFlushMs >= FLUSH_INTERVAL_MS) {
@@ -602,27 +581,23 @@ internal object SmartTxtLogRing {
     }
 
     /**
-     * This process's start time, formatted the way `logcat -T` wants
-     * ("MM-DD HH:MM:SS.mmm", device-local — logcat's own timestamps are local,
-     * unlike [timestamp] which is UTC for filenames).
+     * This process's start time, as epoch ms, for the reader's start anchor.
      *
-     * Used as the anchor on the FIRST spawn of a process. Without it, plain
-     * logcat replays logd's whole buffer, so lines emitted by the PREVIOUS app
-     * process — potentially a previous BUILD — get written into this run's
-     * current.log. That is not hypothetical: a 2026-07-31 bundle carried three
-     * pids in one current.log, and the old-build output in it made the file
-     * look like it predated an update it actually contained.
+     * Used as the anchor on the FIRST connection of a process. Without it,
+     * the reader replays logd's whole buffer, so lines emitted by the
+     * PREVIOUS app process — potentially a previous BUILD — get written into
+     * this run's current.log. That is not hypothetical: a 2026-07-31 bundle
+     * carried three pids in one current.log, and the old-build output in it
+     * made the file look like it predated an update it actually contained.
      *
      * Anchoring at process start (minus a 2s margin so nothing emitted during
      * startup is clipped) keeps everything this process logged and nothing
      * from the one before it.
      */
-    private fun processStartAnchor(): String {
+    private fun processStartAnchor(): Long {
         val startedAgoMs = android.os.SystemClock.elapsedRealtime() -
             android.os.Process.getStartElapsedRealtime()
-        val wallMs = System.currentTimeMillis() - startedAgoMs - 2_000L
-        val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
-        return fmt.format(Date(wallMs))
+        return System.currentTimeMillis() - startedAgoMs - 2_000L
     }
 
     private fun timestamp(): String {
