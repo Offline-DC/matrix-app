@@ -110,6 +110,8 @@ fun DpadMessengerApp(
     /** Export Smart Txt logs to support. Adds an "Export logs" row to Settings
      *  (just above Log out) when set; null hides it. */
     onExportLogs: (() -> Unit)? = null,
+    /** Settings → Linked devices; see [SettingsScreen]. Null hides the row. */
+    onLinkedDevices: (() -> Unit)? = null,
     /** Deep link: open this conversation on top of the room list (set when
      *  the user tapped a message notification). [initialRoomKey] must change
      *  per tap so a fresh notification re-navigates. */
@@ -300,6 +302,7 @@ fun DpadMessengerApp(
                     onForceTokenRefresh = onForceTokenRefresh,
                     onCheckPairing = onCheckPairing,
                     onExportLogs = onExportLogs,
+                    onLinkedDevices = onLinkedDevices,
                 )
             }
         }

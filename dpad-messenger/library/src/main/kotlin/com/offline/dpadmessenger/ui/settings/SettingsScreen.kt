@@ -142,6 +142,10 @@ fun SettingsScreen(
      *  Smart-Txt-only log ring and uploads it). Shown just above Log out when
      *  set; null hides the row. Host handles the result feedback. */
     onExportLogs: (() -> Unit)? = null,
+    /** Opens the host's page for linking and removing other devices. Set only
+     *  where this phone is the account's MAIN device and so is the one that
+     *  manages them (Signal registered standalone); null hides the row. */
+    onLinkedDevices: (() -> Unit)? = null,
 ) {
     // Land focus on the back button on entry, so the screen has a visible
     // highlight and DPAD navigation works immediately (every other screen sets
@@ -320,6 +324,13 @@ fun SettingsScreen(
                     title = "Export logs",
                     subtitle = "Send Smart Txt logs to support to help diagnose an issue",
                     onClick = onExportLogs,
+                )
+            }
+            if (onLinkedDevices != null) {
+                ActionRow(
+                    title = "Linked devices",
+                    subtitle = "Link a computer or tablet, or remove one",
+                    onClick = onLinkedDevices,
                 )
             }
             ActionRow(

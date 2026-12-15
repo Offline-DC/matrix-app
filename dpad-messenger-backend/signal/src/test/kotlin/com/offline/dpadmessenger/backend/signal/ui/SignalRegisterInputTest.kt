@@ -45,4 +45,26 @@ class SignalRegisterInputTest {
         assertNull(captchaTokenFrom("https://signalcaptchas.org/registration/generate.html"))
         assertNull(captchaTokenFrom("signalcaptcha://"))
     }
+
+    /**
+     * JVM level: the rule the text boxes use to decide whether a key leaves the
+     * box. This is the fix for the D-pad being stuck in "ur name" on the phone;
+     * it does not prove Compose delivers the key to the rule (that is only seen
+     * on a handset).
+     */
+    @Test fun `down and up leave a text box when there is somewhere to go`() {
+        assertEquals(FieldHop.DOWN, setupFieldHop(androidx.compose.ui.input.key.Key.DirectionDown, hasDown = true, hasUp = false))
+        assertEquals(FieldHop.UP, setupFieldHop(androidx.compose.ui.input.key.Key.DirectionUp, hasDown = true, hasUp = true))
+        // The top box has nothing above it: up stays with the box.
+        assertEquals(FieldHop.NONE, setupFieldHop(androidx.compose.ui.input.key.Key.DirectionUp, hasDown = true, hasUp = false))
+        // Left / right move the caret and must never move focus.
+        assertEquals(FieldHop.NONE, setupFieldHop(androidx.compose.ui.input.key.Key.DirectionLeft, hasDown = true, hasUp = true))
+    }
+
+    @Test fun `send code names the first thing missing, name before number`() {
+        assertEquals(NumberProblem.NAME, numberProblem(name = " ", number = ""))
+        assertEquals(NumberProblem.NAME, numberProblem(name = "", number = "2025550123"))
+        assertEquals(NumberProblem.NUMBER, numberProblem(name = "jo", number = "555"))
+        assertNull(numberProblem(name = "jo", number = "(202) 555-0123"))
+    }
 }

@@ -154,6 +154,13 @@ fun SignalApp(
                 initialRoomKey = initialRoomKey,
                 autoDeleteDays = autoDeleteDays,
                 onAutoDeleteDaysChange = retention?.let { r -> { days: Int -> r.setAutoDeleteDays(days) } },
+                // Only the account's main device can link and remove others,
+                // so the row exists only when this phone is that device and
+                // the host has a page to open (it owns the camera).
+                onLinkedDevices = remember(linkSession) {
+                    com.offline.dpadmessenger.backend.signal.SignalConfig.onOpenLinkedDevices
+                        ?.takeIf { store.load()?.isPrimary == true }
+                },
             )
         }
         return

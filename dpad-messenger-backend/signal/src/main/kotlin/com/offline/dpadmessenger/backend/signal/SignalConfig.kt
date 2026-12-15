@@ -43,4 +43,14 @@ object SignalConfig {
      */
     @Volatile
     var onCaptchaShown: ((Boolean) -> Unit)? = null
+
+    /**
+     * Opens the host's "linked devices" page (list, link by scanning the other
+     * device's QR, unlink). The page's contents are this module's
+     * `SignalDevicesScreen`; the host supplies the camera around it. When set,
+     * and this phone is the account's main device, Settings shows a
+     * "Linked devices" row that calls this.
+     */
+    @Volatile
+    var onOpenLinkedDevices: (() -> Unit)? = null
 }

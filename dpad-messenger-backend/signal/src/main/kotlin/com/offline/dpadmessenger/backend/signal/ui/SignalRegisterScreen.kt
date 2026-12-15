@@ -4,7 +4,7 @@ import android.annotation.SuppressLint
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -13,11 +13,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -35,9 +33,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.offline.dpadmessenger.backend.signal.CodeTransport
 import com.offline.dpadmessenger.backend.signal.SignalAccount
@@ -51,7 +51,6 @@ import com.offline.dpadmessenger.backend.signal.SignalRegistrationApi
 import com.offline.dpadmessenger.backend.signal.SignalRegistrationClient
 import com.offline.dpadmessenger.backend.signal.SignalRegistrationState
 import com.offline.dpadmessenger.backend.signal.SignalTrust
-import com.offline.dpadmessenger.ui.components.DpadButton
 import com.offline.dpadmessenger.ui.navbar.SoftKey
 import com.offline.dpadmessenger.ui.navbar.SoftKeys
 import kotlinx.coroutines.launch
@@ -128,7 +127,7 @@ fun SignalRegisterFlow(
             // Back must not close the screen mid-request — least of all during
             // "setting up", when the account is being created.
             BackHandler { }
-            CircularProgressIndicator()
+            CircularProgressIndicator(color = SetupInkStrong)
             Spacer(Modifier.height(12.dp))
             Body(s.what + "…")
         }
@@ -168,7 +167,7 @@ fun SignalRegisterFlow(
 
         is SignalRegistrationState.Failed -> {
             val retryFocus = remember { FocusRequester() }
-            LaunchedEffect(Unit) { runCatching { retryFocus.requestFocus() } }
+            AutoFocus(retryFocus)
             Centered(modifier) {
                 Title("didn't work")
                 Spacer(Modifier.height(8.dp))
@@ -176,7 +175,13 @@ fun SignalRegisterFlow(
                 Spacer(Modifier.height(16.dp))
                 // Back to the number screen, not a blind re-send: half the
                 // reasons for landing here are a mistyped number.
-                DpadButton(text = "try again", onClick = { code = ""; client.reset() }, focusRequester = retryFocus)
+                SetupButton(
+                    text = "try again",
+                    onClick = { code = ""; client.reset() },
+                    focusRequester = retryFocus,
+                    onDown = null,
+                    onUp = null,
+                )
             }
         }
 
@@ -188,7 +193,7 @@ fun SignalRegisterFlow(
                 onRegistered(s.account)
             }
             Centered(modifier) {
-                CircularProgressIndicator()
+                CircularProgressIndicator(color = SetupInkStrong)
                 Spacer(Modifier.height(12.dp))
                 Body("ur on signal. opening…")
             }
@@ -196,6 +201,27 @@ fun SignalRegisterFlow(
     }
 }
 
+/** What is wrong with the number page as typed, or null when it can be sent. */
+internal enum class NumberProblem { NAME, NUMBER }
+
+/**
+ * The first thing on the number page that stops "send code", top to bottom, or
+ * null. A plain function so the test can hold the order: the name is asked
+ * for first because it is the first box, and focus goes to whichever is named.
+ */
+internal fun numberProblem(name: String, number: String): NumberProblem? = when {
+    name.isBlank() -> NumberProblem.NAME
+    normalizeE164(number) == null -> NumberProblem.NUMBER
+    else -> null
+}
+
+/**
+ * Name, number, "send code" — Smart Txt's sign-in page with a button under it.
+ *
+ * D-pad order is name → number → send code, each hop explicit (see
+ * [SetupField]). OK in a box moves on the same way, so a person who only ever
+ * presses OK still gets through. The centre soft key always says what OK does.
+ */
 @Composable
 private fun NumberStep(
     number: String,
@@ -205,35 +231,84 @@ private fun NumberStep(
     onSend: (String) -> Unit,
     modifier: Modifier,
 ) {
-    val e164 = normalizeE164(number)
-    val ready = e164 != null && name.isNotBlank()
-    val first = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { first.requestFocus() } }
-    Column(
-        modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Title("set up signal")
-        OutlinedTextField(
-            value = name,
-            onValueChange = { onName(it.take(26)) },
-            label = { Text("ur name") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth().focusRequester(first),
-        )
-        OutlinedTextField(
-            value = number,
-            onValueChange = onNumber,
-            label = { Text("this phone's number") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Body("signal will text a code to this number.", align = TextAlign.Start)
-        DpadButton(text = "send code", onClick = { e164?.let(onSend) }, enabled = ready)
+    val nameFr = remember { FocusRequester() }
+    val numberFr = remember { FocusRequester() }
+    val sendFr = remember { FocusRequester() }
+    // Shown only after "send code" was pressed with something missing: a
+    // complaint about an empty box before anyone has typed in it is noise.
+    var problem by remember { mutableStateOf<NumberProblem?>(null) }
+    fun go(fr: FocusRequester) { runCatching { fr.requestFocus() } }
+    val trySend = {
+        problem = numberProblem(name, number)
+        when (problem) {
+            NumberProblem.NAME -> go(nameFr)
+            NumberProblem.NUMBER -> go(numberFr)
+            null -> normalizeE164(number)?.let(onSend)
+        }
+        Unit
     }
+    AutoFocus(nameFr)
+    Column(
+        modifier = modifier.fillMaxSize().background(SetupPageWhite)
+            .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+    ) {
+        Text("set up signal", style = SetupTitleStyle, modifier = Modifier.padding(top = 20.dp))
+        Text(
+            "signal will text a code to this phone.",
+            style = SetupBodyStyle,
+            modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+        )
+        Spacer(Modifier.height(20.dp))
+        SetupField(
+            label = "ur name",
+            value = name,
+            onValueChange = { onName(it.take(26)); if (problem == NumberProblem.NAME) problem = null },
+            focusRequester = nameFr,
+            keyboardType = KeyboardType.Text,
+            imeAction = ImeAction.Next,
+            onOk = { go(numberFr) },
+            onDown = { go(numberFr) },
+            onUp = null,
+        )
+        Spacer(Modifier.height(8.dp))
+        SetupField(
+            label = "this phone's number",
+            value = number,
+            onValueChange = { onNumber(it); if (problem == NumberProblem.NUMBER) problem = null },
+            focusRequester = numberFr,
+            keyboardType = KeyboardType.Phone,
+            imeAction = ImeAction.Done,
+            onOk = { go(sendFr) },
+            onDown = { go(sendFr) },
+            onUp = { go(nameFr) },
+        )
+        problem?.let {
+            Text(
+                when (it) {
+                    NumberProblem.NAME -> "type ur name first."
+                    NumberProblem.NUMBER -> "that number doesn't look right. type all 10 digits."
+                },
+                style = SetupErrorStyle,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+        SetupButton(
+            text = "send code",
+            onClick = trySend,
+            focusRequester = sendFr,
+            onDown = null,
+            onUp = { go(numberFr) },
+            dimmed = numberProblem(name, number) != null,
+        )
+        Spacer(Modifier.height(12.dp))
+    }
+    SoftKeys(center = SoftKey("send code") { trySend() })
 }
 
+/**
+ * The texted code. D-pad order: code → done → "no text? call me".
+ */
 @Composable
 private fun CodeStep(
     state: SignalRegistrationState.WaitingForCode,
@@ -245,33 +320,72 @@ private fun CodeStep(
     modifier: Modifier,
 ) {
     BackHandler { onBack() }
-    val field = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { field.requestFocus() } }
+    val codeFr = remember { FocusRequester() }
+    val doneFr = remember { FocusRequester() }
+    val callFr = remember { FocusRequester() }
+    var short by remember { mutableStateOf(false) }
+    var onCall by remember { mutableStateOf(false) }
+    fun go(fr: FocusRequester) { runCatching { fr.requestFocus() } }
+    val tryDone = {
+        if (code.length == 6) { short = false; onSubmit() } else { short = true; go(codeFr) }
+    }
+    AutoFocus(codeFr)
     Column(
-        modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = modifier.fillMaxSize().background(SetupPageWhite)
+            .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp),
     ) {
-        Title("enter the code")
-        Body(
+        Text("enter the code", style = SetupTitleStyle, modifier = Modifier.padding(top = 20.dp))
+        Text(
             when {
                 state.wrongCode -> "that code didn't match. check the text and try again."
                 state.tooSoon -> "too soon for another one. the code already sent to ${state.e164} still works."
                 state.transport == CodeTransport.VOICE -> "signal is calling ${state.e164} with a code."
                 else -> "signal texted a code to ${state.e164}."
             },
-            align = TextAlign.Start,
+            style = if (state.wrongCode) SetupErrorStyle else SetupBodyStyle,
+            modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
         )
-        OutlinedTextField(
+        Spacer(Modifier.height(20.dp))
+        SetupField(
+            label = "6 digits",
             value = code,
-            onValueChange = { v -> onCode(v.filter(Char::isDigit).take(6)) },
-            label = { Text("6 digits") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            modifier = Modifier.fillMaxWidth().focusRequester(field),
+            onValueChange = { v -> onCode(v.filter(Char::isDigit).take(6)); short = false },
+            focusRequester = codeFr,
+            keyboardType = KeyboardType.Number,
+            imeAction = ImeAction.Done,
+            // OK with all six typed is "done"; before that it just moves to
+            // the button, where pressing says what is missing.
+            onOk = { if (code.length == 6) tryDone() else go(doneFr) },
+            onDown = { go(doneFr) },
+            onUp = null,
         )
-        DpadButton(text = "done", onClick = onSubmit, enabled = code.length == 6)
-        DpadButton(text = "no text? call me", onClick = onCallMe, primary = false)
+        if (short) {
+            Text("the code is 6 digits.", style = SetupErrorStyle, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
+        }
+        Spacer(Modifier.height(16.dp))
+        SetupButton(
+            text = "done",
+            onClick = tryDone,
+            focusRequester = doneFr,
+            onDown = { go(callFr) },
+            onUp = { go(codeFr) },
+            dimmed = code.length != 6,
+        )
+        Spacer(Modifier.height(8.dp))
+        SetupButton(
+            text = "no text? call me",
+            onClick = onCallMe,
+            focusRequester = callFr,
+            onDown = null,
+            onUp = { go(doneFr) },
+            onFocusedChange = { onCall = it },
+        )
+        Spacer(Modifier.height(12.dp))
     }
+    SoftKeys(
+        left = SoftKey("back") { onBack() },
+        center = if (onCall) SoftKey("call me") { onCallMe() } else SoftKey("done") { tryDone() },
+    )
 }
 
 /**
@@ -453,17 +567,17 @@ internal fun normalizeE164(input: String): String? {
 
 @Composable
 private fun Centered(modifier: Modifier, content: @Composable () -> Unit) {
-    Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+    Box(modifier = modifier.fillMaxSize().background(SetupPageWhite), contentAlignment = Alignment.Center) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+            modifier = Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 16.dp),
         ) { content() }
     }
 }
 
 @Composable
-private fun Title(text: String) = Text(text = text, style = MaterialTheme.typography.titleMedium)
+private fun Title(text: String) = Text(text = text, style = SetupTitleStyle.copy(fontSize = 28.sp, lineHeight = 28.sp), textAlign = TextAlign.Center)
 
 @Composable
 private fun Body(text: String, align: TextAlign = TextAlign.Center) =
-    Text(text = text, style = MaterialTheme.typography.bodyMedium, textAlign = align)
+    Text(text = text, style = SetupBodyStyle, textAlign = align)
