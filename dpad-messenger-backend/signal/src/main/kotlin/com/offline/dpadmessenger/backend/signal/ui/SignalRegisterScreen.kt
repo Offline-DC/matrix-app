@@ -97,6 +97,11 @@ fun SignalRegisterFlow(
     }
     val state by client.state.collectAsState()
 
+    // One line per screen change, under a tag of its own, so a failed setup can
+    // be read off `adb logcat -s SignalReg SignalCaptcha`. Never the state's
+    // toString(): Registered carries the account password.
+    LaunchedEffect(state) { android.util.Log.i(REG_TAG, "state: ${describeForLog(state)}") }
+
     var number by rememberSaveable { mutableStateOf(knownNumber.orEmpty()) }
     var name by rememberSaveable { mutableStateOf("") }
     var code by rememberSaveable { mutableStateOf("") }
@@ -130,7 +135,10 @@ fun SignalRegisterFlow(
 
         is SignalRegistrationState.NeedCaptcha -> CaptchaStep(
             retry = s.retry,
-            onToken = { token -> scope.launch { client.submitCaptcha(token) } },
+            onToken = { token ->
+                android.util.Log.i(CAPTCHA_TAG, "token captured (${token.length} chars) -> sending to signal")
+                scope.launch { client.submitCaptcha(token) }
+            },
             onBack = { client.reset() },
             modifier = modifier,
         )
@@ -298,44 +306,119 @@ private fun CaptchaStep(retry: Boolean, onToken: (String) -> Unit, onBack: () ->
             SignalConfig.onCaptchaShown?.invoke(true)
         }
     }
+    // Bumped when the WebView's renderer process dies, to build a fresh WebView.
+    var generation by remember { mutableStateOf(0) }
     Column(modifier = modifier.fillMaxSize()) {
-        Text(
-            text = if (retry) "that didn't take. do the puzzle again." else "do the puzzle. move the pointer with the arrows.",
-            style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-        )
-        AndroidView(
-            modifier = Modifier.fillMaxWidth().weight(1f),
-            factory = { ctx ->
-                WebView(ctx).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    // Measured against the live page at this panel's width: the
-                    // checkbox widget is 302 px wide and the puzzle it opens is
-                    // 320 x 400, on a 240 px screen. At 100% the checkbox itself
-                    // sits half off the left edge. 75% makes 320 px fit across;
-                    // the puzzle is then still taller than the screen and
-                    // scrolls. Whether it is comfortable at that size is the
-                    // open question a real phone has to answer.
-                    setInitialScale(CAPTCHA_SCALE_PERCENT)
-                    settings.builtInZoomControls = true
-                    settings.displayZoomControls = false
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                            val token = captchaTokenFrom(request.url.toString()) ?: return false
-                            onToken(token)
-                            return true
+        // No instruction line above the puzzle on the first try: every pixel of
+        // a 240x320 screen is needed for it, and the page says what to do.
+        if (retry) {
+            Text(
+                text = "that didn't take. do the puzzle again.",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+        }
+        androidx.compose.runtime.key(generation) {
+            AndroidView(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        android.util.Log.i(CAPTCHA_TAG, "opening $CAPTCHA_URL (webview: ${settings.userAgentString})")
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        // Measured against the live page at this panel's width: the
+                        // checkbox widget is 302 px wide and the puzzle it opens is
+                        // 320 x 400, on a 240 px screen. 75% makes 320 px fit across.
+                        setInitialScale(CAPTCHA_SCALE_PERCENT)
+                        settings.builtInZoomControls = true
+                        settings.displayZoomControls = false
+                        // The page's own console and errors, in logcat. Without
+                        // this a puzzle that fails inside the page fails silently.
+                        webChromeClient = object : android.webkit.WebChromeClient() {
+                            override fun onConsoleMessage(m: android.webkit.ConsoleMessage): Boolean {
+                                android.util.Log.i(CAPTCHA_TAG, "console ${m.messageLevel()}: ${m.message()} (${m.sourceId()}:${m.lineNumber()})")
+                                return true
+                            }
                         }
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                                val url = request.url.toString()
+                                val token = captchaTokenFrom(url)
+                                if (token == null) {
+                                    android.util.Log.i(CAPTCHA_TAG, "navigating: ${url.take(120)}")
+                                    return false
+                                }
+                                onToken(token)
+                                return true
+                            }
+
+                            override fun onPageFinished(view: WebView, url: String) {
+                                android.util.Log.i(CAPTCHA_TAG, "page finished: ${url.take(120)}")
+                                // Signal's page centres the widget in a box exactly
+                                // one screen tall. On a screen this short, whatever
+                                // does not fit ends up ABOVE the top edge, where no
+                                // amount of scrolling reaches it. Pin it to the top
+                                // and make the page tall enough to scroll the whole
+                                // puzzle into view.
+                                view.evaluateJavascript(CAPTCHA_LAYOUT_FIX, null)
+                            }
+
+                            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                                android.util.Log.w(CAPTCHA_TAG, "load error ${error.errorCode} ${error.description} for ${request.url.toString().take(120)}")
+                            }
+
+                            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: android.webkit.WebResourceResponse) {
+                                android.util.Log.w(CAPTCHA_TAG, "http ${response.statusCode} for ${request.url.toString().take(120)}")
+                            }
+
+                            // The renderer is a separate process and Android Go
+                            // kills it under memory pressure (seen on the first
+                            // bench run). Returning true keeps the launcher alive;
+                            // the dead WebView is replaced with a new one.
+                            override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                                android.util.Log.w(CAPTCHA_TAG, "renderer gone (crashed=${detail.didCrash()}) -> reloading the puzzle")
+                                generation++
+                                return true
+                            }
+                        }
+                        loadUrl(CAPTCHA_URL)
                     }
-                    loadUrl(CAPTCHA_URL)
-                }
-            },
-            // Without this the WebView outlives the screen and keeps hCaptcha's
-            // scripts running behind the code-entry page.
-            onRelease = { it.stopLoading(); it.destroy() },
-        )
+                },
+                // Without this the WebView outlives the screen and keeps hCaptcha's
+                // scripts running behind the code-entry page.
+                onRelease = { runCatching { it.stopLoading(); it.destroy() } },
+            )
+        }
         SoftKeys(right = SoftKey("back") { onBack() })
     }
+}
+
+internal const val REG_TAG = "SignalReg"
+internal const val CAPTCHA_TAG = "SignalCaptcha"
+
+/**
+ * Top-align Signal's captcha page and let it scroll. Injected after load; the
+ * page is theirs, so this only adds a style element and can be dropped the day
+ * the page handles short screens itself.
+ */
+private const val CAPTCHA_LAYOUT_FIX = """
+(function () {
+  var s = document.createElement('style');
+  s.textContent = 'html,body{height:auto!important;min-height:640px!important}' +
+    '#container{height:auto!important;justify-content:flex-start!important;align-items:flex-start!important;padding-top:4px!important}';
+  document.head.appendChild(s);
+  window.scrollTo(0, 0);
+})();
+"""
+
+/** What a state may say in logcat: no password, no full phone number, no code. */
+internal fun describeForLog(state: SignalRegistrationState): String = when (state) {
+    is SignalRegistrationState.Registered ->
+        "Registered(preKeysUploaded=${state.preKeysUploaded}, profileWritten=${state.profileWritten})"
+    is SignalRegistrationState.WaitingForCode ->
+        "WaitingForCode(number=…${state.e164.takeLast(4)}, transport=${state.transport}, wrongCode=${state.wrongCode}, tooSoon=${state.tooSoon})"
+    is SignalRegistrationState.Failed -> "Failed(${state.reason}: ${state.message})"
+    else -> state.toString()
 }
 
 /** Signal-Android's `BuildConfig.SIGNAL_CAPTCHA_URL` for production registration. */
