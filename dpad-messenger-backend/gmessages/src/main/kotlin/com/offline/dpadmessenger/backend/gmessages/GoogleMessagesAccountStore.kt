@@ -95,7 +95,24 @@ class GoogleMessagesAccountStore(context: Context) {
     // cookie-auth port can persist/refresh them. Encoded as name\tvalue lines
     // (cookie names/values never contain tab or newline).
 
-    fun saveCookies(cookies: Map<String, String>) {
+    fun saveCookies(relayed: Map<String, String>) {
+        // The login helpers can ride Google's attestation token inside the relayed
+        // map (matrix-app#49). Peel it off FIRST: everything below treats the map as
+        // cookies, and this key must never reach Google in a Cookie header.
+        val (cookies, attestation) = GMAttestation.splitFromCookies(relayed)
+        if (relayed.containsKey(GMAttestation.COOKIE_KEY)) {
+            if (attestation == null) {
+                android.util.Log.w("GMCookies", "attestation: helper sent one we can't read — ignored")
+                clearAttestation()
+            } else {
+                saveAttestation(attestation)
+            }
+        }
+        // No else-branch on purpose: this also runs for every Set-Cookie write-back
+        // and for the link-time PSIDTS mint, which happen BETWEEN the relay saving a
+        // token and SignInGaia using it. Staleness is handled where it is used
+        // (GMGaiaClient takes it once and refuses old ones), and logout's clear()
+        // wipes it with everything else.
         // Persist the harvest VERBATIM — including the rotating __Secure-1PSIDTS /
         // __Secure-3PSIDTS pair.
         //
@@ -165,6 +182,22 @@ class GoogleMessagesAccountStore(context: Context) {
     fun cookiesAgeMs(): Long? {
         val t = prefs.getLong(KEY_COOKIES_SAVED_AT, 0L)
         return if (t == 0L) null else System.currentTimeMillis() - t
+    }
+
+    // ---- Google's sign-in attestation (matrix-app#49) ---------------------------
+    // One-shot: minted by the helper for THIS login, used by the next SignInGaia,
+    // then dropped. Encoded exactly as relayed (see GMAttestation.parse).
+
+    fun saveAttestation(a: GMAttestation) {
+        prefs.edit().putString(KEY_ATTESTATION, GMAttestation.encode(a)).apply()
+        android.util.Log.i("GMCookies", "attestation: stored from helper (${a.describe()})")
+    }
+
+    /** The stored attestation, or null. Does not consume it. */
+    fun loadAttestation(): GMAttestation? = GMAttestation.parse(prefs.getString(KEY_ATTESTATION, null))
+
+    fun clearAttestation() {
+        if (prefs.contains(KEY_ATTESTATION)) prefs.edit().remove(KEY_ATTESTATION).apply()
     }
 
     fun loadCookies(): Map<String, String> {
@@ -434,6 +467,7 @@ class GoogleMessagesAccountStore(context: Context) {
         private const val KEY_SCHEMA_VERSION = "schemaVersion"
         private const val KEY_COOKIES = "gaiaCookies"
         private const val KEY_COOKIES_SAVED_AT = "gaiaCookiesSavedAtMs"
+        private const val KEY_ATTESTATION = "gaiaAttestation"
         private const val KEY_TOKEN_ISSUED_AT = "tokenIssuedAtMs"
         private const val KEY_TACHYON_AUTH = "tachyonAuthToken"
         private const val KEY_TOKEN_TTL = "tokenTtl"
