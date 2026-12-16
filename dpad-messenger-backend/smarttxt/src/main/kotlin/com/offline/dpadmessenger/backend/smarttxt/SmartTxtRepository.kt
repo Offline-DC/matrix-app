@@ -15,6 +15,7 @@ import com.offline.dpadmessenger.backend.smarttxt.transport.RegisterResult
 import com.offline.dpadmessenger.backend.smarttxt.transport.RelayWebSocketTransport
 import com.offline.dpadmessenger.data.MessageRepository
 import org.json.JSONObject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -357,7 +358,18 @@ object SmartTxtRepository {
             twoFactorProvider = twoFactorProvider,
             fsaProvider = fsaProvider,
         )
-        return finishRegister(appContext, store, appleId, session().register(request))
+        val result = try {
+            session().register(request)
+        } catch (e: CancellationException) {
+            // Sign-in left part-way (the setup screen went away on the 2FA or security-key
+            // step): roll status back as a failure would, record it, and let the
+            // cancellation through instead of reporting a failure (Offline-DC/matrix-app#27).
+            _status.value = SmartTxtStatus.UNREGISTERED
+            Log.i(TAG, "registration cancelled: sign-in left part-way")
+            SmartTxtEvents.record(appContext, "REGISTER_FAIL", RustPushBridge.SIGN_IN_CANCELLED)
+            throw e
+        }
+        return finishRegister(appContext, store, appleId, result)
     }
 
     /** Shared post-register persistence for both [register] overloads: on

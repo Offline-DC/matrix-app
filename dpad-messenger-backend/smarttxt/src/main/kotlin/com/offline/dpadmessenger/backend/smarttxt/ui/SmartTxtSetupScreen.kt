@@ -252,7 +252,7 @@ fun SmartTxtSetupScreen(
         // the main thread so the UI stays responsive (Compose state writes are
         // safe from a background thread).
         registration = scope.launch(Dispatchers.IO) {
-            val result = SmartTxtRepository.register(
+            val result = try { SmartTxtRepository.register(
                 context = context,
                 config = MacOSConfig.placeholder(),
                 appleId = appleId.trim(),
@@ -296,7 +296,13 @@ fun SmartTxtSetupScreen(
                         response
                     }
                 },
-            )
+            ) } catch (e: kotlinx.coroutines.CancellationException) {
+                // This screen left mid sign-in, which cancels the sign-in
+                // (Offline-DC/matrix-app#27). Nothing to show here any more, but an
+                // iPhone waiting on "enter code on ur dumbphone" must still be told.
+                ack(SmartTxtLoginAck.FAILED)
+                throw e
+            }
             pending2fa = null
             signingIn = false
             verifying = false

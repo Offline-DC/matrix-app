@@ -9,8 +9,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 
@@ -18,36 +20,18 @@ import java.io.IOException
  * Offline-DC/matrix-app#27: leaving the sign-in screen mid sign-in cancelled the
  * coroutine, and the CancellationException was shown and logged as
  * "Sign-in failed. (Technical detail: rememberCoroutineScope left the composition)".
+ * It is now rolled back and rethrown; see also RustPushBridgeRegisterWithLoginTest,
+ * which drives registerWithLogin itself.
  */
 class RustPushBridgeSignInCancelTest {
 
     @Test
-    fun `leaving the screen mid sign-in reads as cancelled, not as a technical error`() {
-        val e = CancellationException("rememberCoroutineScope left the composition")
-        val failure = RustPushBridge.signInFailureFor(e)
-        assertEquals("Sign-in cancelled.", failure.message)
-        assertSame(e, failure.cause)
-    }
-
-    @Test
-    fun `a real cancellation from a cancelled scope, as the setup screen produces it`() = runBlocking {
-        // Same shape as SmartTxtSetupScreen: sign-in runs in a scope the screen owns and
-        // suspends waiting for the 2FA code; the screen goes away and the scope is cancelled.
-        val screenScope = CoroutineScope(Dispatchers.Default)
-        val waitingFor2fa = CompletableDeferred<String?>()
-        val result = CompletableDeferred<RegistrationResult.Failure>()
-        val started = CompletableDeferred<Unit>()
-        screenScope.launch {
-            try {
-                started.complete(Unit)
-                waitingFor2fa.await()
-            } catch (t: Throwable) {
-                result.complete(RustPushBridge.signInFailureFor(t))
-            }
-        }
-        started.await()
-        screenScope.cancel("rememberCoroutineScope left the composition")
-        assertEquals("Sign-in cancelled.", result.await().message)
+    fun `leaving the screen mid sign-in is recognised as left part-way, a timeout is not`() {
+        assertTrue(RustPushBridge.isLeftPartWay(CancellationException("rememberCoroutineScope left the composition")))
+        val timeout = runCatching { runBlocking { withTimeout(1) { CompletableDeferred<Unit>().await() } } }
+            .exceptionOrNull()!!
+        assertFalse(RustPushBridge.isLeftPartWay(timeout))
+        assertFalse(RustPushBridge.isLeftPartWay(IOException("x")))
     }
 
     @Test
@@ -60,22 +44,28 @@ class RustPushBridgeSignInCancelTest {
     //    the tests above pin the helper only; these drive the call site's wrapper). ──
 
     @Test
-    fun `sign-in body cancelled while waiting for 2FA reports Sign-in cancelled`() = runBlocking {
+    fun `sign-in body cancelled while waiting for 2FA rolls back and rethrows`() = runBlocking {
         val screenScope = CoroutineScope(Dispatchers.Default)
         val waitingFor2fa = CompletableDeferred<String?>()
         val started = CompletableDeferred<Unit>()
-        val result = CompletableDeferred<RegistrationResult>()
+        val outcome = CompletableDeferred<Any?>()
+        var rolledBack = false
         screenScope.launch {
-            result.complete(RustPushBridge.guardSignIn {
-                started.complete(Unit)
-                waitingFor2fa.await() // the 2FA prompt; never answered
-                RegistrationResult.Failure("unreachable")
-            })
+            try {
+                outcome.complete(RustPushBridge.guardSignIn(onLeftPartWay = { rolledBack = true }) {
+                    started.complete(Unit)
+                    waitingFor2fa.await() // the 2FA prompt; never answered
+                    RegistrationResult.Failure("unreachable")
+                })
+            } catch (t: Throwable) {
+                outcome.complete(t)
+                throw t
+            }
         }
         started.await()
         screenScope.cancel("rememberCoroutineScope left the composition")
-        val failure = result.await() as RegistrationResult.Failure
-        assertEquals("Sign-in cancelled.", failure.message)
+        assertTrue(outcome.await() is CancellationException)
+        assertTrue(rolledBack)
     }
 
     @Test
@@ -94,7 +84,7 @@ class RustPushBridgeSignInCancelTest {
 
     @Test
     fun `a withTimeout firing inside sign-in is not reported as the user cancelling`() = runBlocking {
-        val failure = RustPushBridge.guardSignIn {
+        val failure = RustPushBridge.guardSignIn(onLeftPartWay = { error("not a cancel") }) {
             runBlocking { withTimeout(10) { CompletableDeferred<Unit>().await() } }
             RegistrationResult.Failure("unreachable")
         } as RegistrationResult.Failure
