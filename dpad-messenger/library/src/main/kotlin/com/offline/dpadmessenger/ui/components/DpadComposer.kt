@@ -446,12 +446,21 @@ fun DpadComposer(
                                 // Keys) turns OK into the field's Send action itself and the
                                 // key never reaches us. With the HIT's slider open the keyboard
                                 // steps aside and passes every key straight to the app, so OK
-                                // (and the QWERTY's Enter) arrived here as plain key events that
-                                // a text field does nothing with -- people had to tab over to
-                                // the send button. Send if there is something to send; an empty
-                                // field swallows the press rather than complaining. HIT hardware
-                                // keys only, so the TCL path is untouched.
-                                Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+                                // arrived here as a plain key event that a text field does
+                                // nothing with -- people had to tab over to the send button.
+                                // Send if there is something to send; an empty field swallows
+                                // the press rather than complaining. HIT hardware keys only, so
+                                // the TCL path is untouched.
+                                //
+                                // OK only, NOT the slide-out QWERTY's Enter. On the HIT, OK is
+                                // the front keypad (aw9523-key, scan 28 -> DPAD_CENTER) and Enter
+                                // is the QWERTY (mtk-kpd, scan 28 -> ENTER), measured with getevent
+                                // 2026-12-15. Enter falls through to the multi-line field, which
+                                // starts a new line itself (Compose: Key.Enter -> NEW_LINE ->
+                                // commit "\n" when !singleLine), as Enter does in the phone's
+                                // other message boxes (dumb txt). Enter used to send here as well, which
+                                // sent half-written texts and made multi-line messages impossible.
+                                Key.DirectionCenter -> {
                                     if (!isFromHitHardwareKeys(event)) return@onPreviewKeyEvent false
                                     if (fieldValue.text.isNotBlank() || pendingAttachmentUri != null) submit()
                                     true
