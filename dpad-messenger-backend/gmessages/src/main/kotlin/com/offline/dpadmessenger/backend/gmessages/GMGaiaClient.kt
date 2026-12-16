@@ -68,6 +68,18 @@ class GMGaiaClient(context: Context) {
 
     @Volatile private var loginRefused = false
 
+    /**
+     * True when the last [run] was refused with Google's "attestation required"
+     * (403, TachyonError 49 — matrix-app#49). The cure is a fresh sign-in on the
+     * phone app or the Firefox add-on, which mints the token Google wants; the
+     * launcher can use this to say so instead of a generic failure.
+     */
+    @Volatile var attestationRequired: Boolean = false
+        private set
+
+    /** What happened to the helper's attestation on the last [run], for the result line. */
+    @Volatile private var attestOutcome: String = "none"
+
     /** Cancel an in-progress pairing handshake (no-op if not yet started or
      *  already done). The blocking [run] returns false shortly after. */
     fun cancel() {
@@ -93,6 +105,8 @@ class GMGaiaClient(context: Context) {
         configCode = 0
         signInCode = 0
         loginRefused = false
+        attestationRequired = false
+        attestOutcome = "none"
         val ok = runInner(onEmoji, onSecuring)
         // ONE line per attempt, so a capture with several retries reads as a
         // table instead of interleaved blocks. The 2026-08-14 report took four
@@ -102,7 +116,7 @@ class GMGaiaClient(context: Context) {
         Log.i(
             TAG_RESULT,
             "ATTEMPT #$attempt result=${if (ok) "PAIRED" else "FAILED"} " +
-                "config=$configCode signIn=$signInCode " +
+                "config=$configCode signIn=$signInCode attest=$attestOutcome " +
                 "elapsed=${(System.currentTimeMillis() - t0) / 100 / 10.0}s " +
                 "cookieAge=${store.cookiesAgeMs()?.let { "${it / 1000}s" } ?: "unknown"}",
         )
@@ -115,6 +129,10 @@ class GMGaiaClient(context: Context) {
         // __Secure-3PSIDTS into this map before anything else touches Google, so
         // fetchConfig and SignInGaia are authenticated with the completed set.
         val cookies = HashMap(store.loadCookies())
+        // Google's sign-in attestation, if the helper sent one with this login
+        // (matrix-app#49). Taken ONCE: a token is good for one SignInGaia, and a
+        // retry or a later emoji re-link must not replay a stale one.
+        val attestation = takeAttestation()
         if (!GMCookieAuth.hasRequiredCookies(cookies)) {
             Log.w(TAG, "run: missing required cookies; have=${cookies.keys.sorted()}")
             loginRefused = true
@@ -204,7 +222,34 @@ class GMGaiaClient(context: Context) {
             Log.i(TAG, "run: no device UUID from config — reusing persisted web-device UUID")
             stored
         }
-        return signInGaia(cookies, sessionId, onEmoji)
+        return signInGaia(cookies, sessionId, onEmoji, attestation)
+    }
+
+    /**
+     * Read and REMOVE the stored attestation. Returns null (and records why in
+     * [attestOutcome]) when there is none, the helper reported a failure, or it is
+     * older than [ATTESTATION_MAX_AGE_MS] — Google binds the token to a moment, and
+     * an old one would only earn the same 49 with a confusing log.
+     */
+    private fun takeAttestation(): GMAttestation? {
+        val a = store.loadAttestation()
+        store.clearAttestation()
+        if (a == null) {
+            attestOutcome = "none"
+            Log.i(TAG_PAIR, "ATTEST none — this login came without one (older helper or computer QR path)")
+            return null
+        }
+        Log.i(TAG_PAIR, "ATTEST from helper: ${a.describe()}")
+        val age = if (a.mintedAtMs > 0) System.currentTimeMillis() - a.mintedAtMs else 0L
+        return when {
+            !a.usable -> { attestOutcome = "helper-failed"; null }
+            age > ATTESTATION_MAX_AGE_MS -> {
+                attestOutcome = "stale"
+                Log.w(TAG_PAIR, "ATTEST dropped: ${age / 1000}s old (max ${ATTESTATION_MAX_AGE_MS / 1000}s)")
+                null
+            }
+            else -> { attestOutcome = "sent"; a }
+        }
     }
 
     /**
@@ -448,6 +493,7 @@ class GMGaiaClient(context: Context) {
         cookies: Map<String, String>,
         sessionId: String,
         onEmoji: (String) -> Unit,
+        attestation: GMAttestation?,
     ): Boolean {
         // Local ECDSA P-256 identity ("RefreshKey"); its X.509 (PKIX) DER public
         // key goes in the request. (Persisted in Phase 4 for RegisterRefresh.)
@@ -471,34 +517,28 @@ class GMGaiaClient(context: Context) {
         }
         val deviceIdStr = "messages-web-" + hex
 
-        // --- build the pblite SignInGaiaRequest -----------------------------
-        // configVersion {Year=3,Month=4,Day=5,V1=7,V2=9}
-        val configVersion = GMSessionProto.CONFIG_VERSION_PBLITE
-        // AuthMessage { requestID=1, network=3, configVersion=7 } (no token yet)
-        val authMessage = sparse(
-            7,
-            0 to PbLite.jsonString(requestId),
-            2 to PbLite.jsonString(GDITTO),
-            6 to configVersion,
-        )
-        // Inner.DeviceID { unknownInt1=1 -> 3, deviceID=2 -> "messages-web-..." }
-        val deviceId = sparse(2, 0 to "3", 1 to PbLite.jsonString(deviceIdStr))
         // Inner.Data { someData=3: bytes = pubDer } — binary protobuf, base64'd
         // (a "pblite_binary" field), placed as a string.
         val innerDataBin = ProtoWriter().bytes(3, pubDer).toByteArray()
         val innerDataB64 = Base64.encodeToString(innerDataBin, Base64.NO_WRAP)
-        // Inner { deviceID=1, someData=36 }
-        val inner = sparse(36, 0 to deviceId, 35 to PbLite.jsonString(innerDataB64))
-        // SignInGaiaRequest { authMessage=1, inner=2, unknownInt3=3, network=4 }
-        val requestPblite = "[$authMessage,$inner,null,${PbLite.jsonString(GDITTO)}]"
+        val requestPblite = buildSignInGaiaRequest(requestId, deviceIdStr, innerDataB64, attestation)
 
+        // take(400) stops well before field 39: the attestation token is never logged.
         Log.i(TAG, "signInGaia request (${requestPblite.length} chars): ${requestPblite.take(400)}")
 
-        val req = Request.Builder()
+        val builder = Request.Builder()
             .url(SIGN_IN_GAIA_URL)
             .post(requestPblite.toRequestBody(CONTENT_TYPE_PBLITE.toMediaType()))
             .gaiaHeaders(cookies)
-            .build()
+        // The token vouches for ONE browser. Present ourselves as that browser on this
+        // request (and drop the Chrome client hints when it was Firefox, which has none).
+        if (attestation != null) {
+            for ((name, value) in attestation.requestHeaders()) {
+                if (value != null) builder.header(name, value) else builder.removeHeader(name)
+            }
+            Log.i(TAG_PAIR, "ATTEST attached to SignInGaia (field 39) as ${attestation.describe()}")
+        }
+        val req = builder.build()
 
         return runCatching {
             http.newCall(req).execute().use { resp ->
@@ -508,6 +548,20 @@ class GMGaiaClient(context: Context) {
                 if (!resp.isSuccessful) {
                     Log.w(TAG, "signInGaia failed body: ${body.take(800)}")
                     Log.w(TAG, "signInGaia failed headers: ${diagHeaders(resp)}")
+                    if (GMAttestation.isAttestationRequired(resp.code, body)) {
+                        attestationRequired = true
+                        Log.w(TAG_PAIR, "ATTEST Google requires attestation (403 / TachyonError 49); " +
+                            "sent=${attestation != null} — " +
+                            if (attestation == null) "this login came without a token"
+                            else "Google refused the token we sent")
+                        lastError = if (attestation == null) {
+                            "Google now asks to check the sign-in came from a real browser. " +
+                                "Sign in again with the Dumb Down app on your phone (or the Firefox add-on on a computer)."
+                        } else {
+                            "Google didn't accept the sign-in check. Sign in again with the Dumb Down app on your phone."
+                        }
+                        return@use false
+                    }
                     lastError = describeHttpFailure("Google sign-in", resp.code, body)
                     return@use false
                 }
@@ -711,15 +765,6 @@ class GMGaiaClient(context: Context) {
             .header("sec-fetch-dest", "empty")
     }
 
-    /** Build a pblite array of [size] with the given (0-based index → raw JSON
-     *  value) entries; all other slots are `null`. */
-    private fun sparse(size: Int, vararg entries: Pair<Int, String>): String {
-        val map = entries.toMap()
-        return (0 until size).joinToString(prefix = "[", postfix = "]", separator = ",") {
-            map[it] ?: "null"
-        }
-    }
-
     /**
      * Lowercase 32-char hex of a web-device id, accepting BOTH shapes we see.
      *
@@ -798,6 +843,44 @@ class GMGaiaClient(context: Context) {
         /** Process-wide so repeated retries read as #1..#n in one capture. */
         private val ATTEMPTS = AtomicInteger(0)
         private const val GDITTO = "GDitto"
+
+        /** An attestation older than this is dropped rather than sent (see takeAttestation). */
+        internal const val ATTESTATION_MAX_AGE_MS = 10 * 60 * 1000L
+
+        /**
+         * The pblite SignInGaiaRequest. Pure, so a JVM test can pin the layout.
+         *
+         *     SignInGaiaRequest { authMessage=1, inner=2, unknownInt3=3, network=4 }
+         *     AuthMessage       { requestID=1, network=3, configVersion=7 }
+         *     Inner             { deviceID=1, someData(refresh key)=36, botGuardToken=39 }
+         *     Inner.DeviceID    { unknownInt1=1 -> 3, deviceID=2 -> "messages-web-..." }
+         */
+        internal fun buildSignInGaiaRequest(
+            requestId: String,
+            deviceIdStr: String,
+            innerDataB64: String,
+            attestation: GMAttestation?,
+            isRetry: Boolean = false,
+        ): String {
+            fun sparse(size: Int, vararg entries: Pair<Int, String>): String {
+                val map = entries.toMap()
+                return (0 until size).joinToString(prefix = "[", postfix = "]", separator = ",") { map[it] ?: "null" }
+            }
+            val authMessage = sparse(
+                7,
+                0 to PbLite.jsonString(requestId),
+                2 to PbLite.jsonString(GDITTO),
+                6 to GMSessionProto.CONFIG_VERSION_PBLITE,
+            )
+            val deviceId = sparse(2, 0 to "3", 1 to PbLite.jsonString(deviceIdStr))
+            val innerEntries = buildList {
+                add(0 to deviceId)
+                add(35 to PbLite.jsonString(innerDataB64))
+                if (attestation != null && attestation.usable) add(38 to attestation.toPbLite(isRetry))
+            }
+            val inner = sparse(if (innerEntries.size == 3) 39 else 36, *innerEntries.toTypedArray())
+            return "[$authMessage,$inner,null,${PbLite.jsonString(GDITTO)}]"
+        }
         private const val CONTENT_TYPE_PBLITE = "application/json+protobuf"
         private const val CONFIG_URL = "https://messages.google.com/web/config"
         private const val SIGN_IN_GAIA_URL =

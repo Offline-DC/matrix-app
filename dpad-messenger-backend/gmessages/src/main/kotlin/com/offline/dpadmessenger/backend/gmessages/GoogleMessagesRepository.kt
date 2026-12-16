@@ -352,7 +352,11 @@ object GoogleMessagesRepository {
      */
     fun adoptFreshCookiesAsync(cookies: Map<String, String>) {
         val repo = instance as? GoogleMessagesMessageRepository ?: return
-        CoroutineScope(Dispatchers.IO).launch { repo.adoptFreshCookies(cookies) }
+        // The relayed map can carry the helper's attestation token under a reserved
+        // key (matrix-app#49). A live session has no use for it, and the session
+        // client sends its map verbatim as a Cookie header — strip it here.
+        val (realCookies, _) = GMAttestation.splitFromCookies(cookies)
+        CoroutineScope(Dispatchers.IO).launch { repo.adoptFreshCookies(realCookies) }
     }
 
     /**
