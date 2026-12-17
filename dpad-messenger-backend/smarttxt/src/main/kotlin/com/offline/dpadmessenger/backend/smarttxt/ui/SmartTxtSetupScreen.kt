@@ -132,6 +132,16 @@ fun SmartTxtSetupScreen(
     // The form, from the start (17 Nov): the person types their Apple ID here,
     // on the flip. See SignInStep for the waiting page this used to open on.
     var step by remember { mutableStateOf(SignInStep.CREDENTIALS) }
+    // Sign-in funnel: one event per page this screen moves to (credentials →
+    // 2FA / security key → registering → success). SUCCESS is the completed
+    // event; failures are reported where the result lands, below.
+    LaunchedEffect(step) {
+        if (step == SignInStep.SUCCESS) {
+            com.offline.dpadmessenger.backend.core.analytics.Analytics.track(com.offline.dpadmessenger.backend.core.analytics.Events.SIGN_IN_COMPLETED, mapOf("service" to "smart_txt"))
+        } else {
+            com.offline.dpadmessenger.backend.core.analytics.Analytics.track(com.offline.dpadmessenger.backend.core.analytics.Events.SIGN_IN_STEP, mapOf("service" to "smart_txt", "step" to step.name.lowercase()))
+        }
+    }
 
     // Set by "login manually" on the waiting page, and never cleared while this
     // screen is up: from then on it is today's sign-in form, and a login from
@@ -302,6 +312,20 @@ fun SmartTxtSetupScreen(
             verifying = false
             when (result) {
                 is RegistrationResult.Failure -> {
+                    // Every failed attempt, whichever page it lands on. A user
+                    // backing out of 2FA or asking for a new code is not a
+                    // failure the user saw, so it is flagged rather than dropped.
+                    com.offline.dpadmessenger.backend.core.analytics.Analytics.track(
+                        com.offline.dpadmessenger.backend.core.analytics.Events.SIGN_IN_FAILED,
+                        mapOf(
+                            "service" to "smart_txt",
+                            "message" to result.message,
+                            "route" to if (manual) "flip" else "iphone",
+                            "user_cancelled" to cancelledByUser,
+                            "resend" to resending,
+                            "error_type" to result.cause?.javaClass?.simpleName,
+                        ),
+                    )
                     if (resending) {
                         resending = false
                         android.util.Log.i("SmartTxtSignIn", "2FA resend — logging in again for a new code")
@@ -1570,6 +1594,7 @@ private val FeedbackBody = androidx.compose.ui.text.TextStyle(
 @Composable
 private fun SignInErrorPage(message: String, onRetry: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(message) { com.offline.dpadmessenger.backend.core.analytics.Analytics.trackError(source = "smart_txt_sign_in", message = message) }
     val scope = rememberCoroutineScope()
     val pageFr = remember { FocusRequester() }
     var armed by remember { mutableStateOf(false) }
@@ -1645,7 +1670,7 @@ private fun SignInErrorPage(message: String, onRetry: () -> Unit) {
         left = com.offline.dpadmessenger.ui.navbar.SoftKey(if (reporting) "sending\u2026" else "report") {
             if (!reporting) {
                 reporting = true
-                android.widget.Toast.makeText(context, "Reporting error to support...", android.widget.Toast.LENGTH_SHORT).show()
+                com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(context, "Reporting error to support...", android.widget.Toast.LENGTH_SHORT).show()
                 scope.launch {
                     val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         com.offline.dpadmessenger.backend.smarttxt.SmartTxtLogExporter.export(context.applicationContext)
@@ -1655,7 +1680,7 @@ private fun SignInErrorPage(message: String, onRetry: () -> Unit) {
                         onSuccess = { ref -> "Report sent to support. Reference: $ref" },
                         onFailure = { e -> "Couldn't send report: ${e.message ?: "unknown error"}" },
                     )
-                    android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                    com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
                 }
             }
         },

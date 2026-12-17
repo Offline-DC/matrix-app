@@ -119,6 +119,7 @@ fun SmartTxtApp(
             key(pickerResetKey) {
                 OnboardingHandlePicker(
                     onContinue = {
+                        com.offline.dpadmessenger.backend.core.analytics.Analytics.track("Smart Txt Handles Configured", mapOf("in_setup" to true))
                         if (onSetupComplete != null) onSetupComplete() else handlesConfigured = true
                     },
                 )
@@ -130,6 +131,7 @@ fun SmartTxtApp(
                 onContinue = {
                     // Hand off to the host when it asked for it; otherwise fall
                     // through to the chats as normal. See [onSetupComplete].
+                    com.offline.dpadmessenger.backend.core.analytics.Analytics.track("Smart Txt Handles Configured", mapOf("in_setup" to false))
                     if (onSetupComplete != null) onSetupComplete() else handlesConfigured = true
                 },
             )
@@ -345,7 +347,7 @@ private fun SmartTxtChat(
         // If you need a test hook, add one behind @VisibleForTesting — do not
         // reintroduce a second production path to registration.
         onReregister = {
-            Toast.makeText(context, "Reconnecting iMessage…", Toast.LENGTH_SHORT).show()
+            com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(context, "Reconnecting iMessage…", Toast.LENGTH_SHORT).show()
             scope.launch {
                 val outcome = withContext(Dispatchers.IO) {
                     SmartTxtRepository.fixConnection(context)
@@ -360,12 +362,12 @@ private fun SmartTxtChat(
                         "Still reconnecting in the background — you can keep using Smart Txt."
                     is SmartTxtRepository.FixOutcome.NeedsUser -> outcome.message
                 }
-                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(context, msg, Toast.LENGTH_LONG).show()
             }
             Unit
         },
         onExportLogs = {
-            Toast.makeText(context, "Exporting Smart Txt logs...", Toast.LENGTH_SHORT).show()
+            com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(context, "Exporting Smart Txt logs...", Toast.LENGTH_SHORT).show()
             scope.launch {
                 val result = withContext(Dispatchers.IO) {
                     SmartTxtLogExporter.export(context.applicationContext)
@@ -374,7 +376,7 @@ private fun SmartTxtChat(
                     onSuccess = { ref -> "Logs sent to support. Reference: $ref" },
                     onFailure = { e -> "Couldn't send logs: ${e.message ?: "unknown error"}" },
                 )
-                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(context, msg, Toast.LENGTH_LONG).show()
             }
             Unit
         },

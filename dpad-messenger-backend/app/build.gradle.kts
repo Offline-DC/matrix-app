@@ -1,3 +1,16 @@
+import java.util.Properties
+
+// Mixpanel token for this standalone messenger build — same source order as
+// the launcher's: MIXPANEL_TOKEN env var, then `mixpanel.token` in this
+// build's local.properties. Unset (the normal case for this dev app) → analytics
+// stays off, so it can't mix demo traffic into the phones' data by accident.
+val mixpanelToken: String = System.getenv("MIXPANEL_TOKEN")?.takeIf { it.isNotBlank() }
+    ?: Properties().run {
+        val f = rootProject.file("local.properties")
+        if (f.exists()) f.inputStream().use { load(it) }
+        getProperty("mixpanel.token") ?: ""
+    }
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -17,9 +30,13 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "0.1.0"
+        buildConfigField("String", "MIXPANEL_TOKEN", "\"$mixpanelToken\"")
     }
 
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     // kotlinCompilerExtensionVersion was removed under Kotlin 2.0+;
     // the version of the Compose Compiler now follows the Kotlin
     // version via the `org.jetbrains.kotlin.plugin.compose` plugin.

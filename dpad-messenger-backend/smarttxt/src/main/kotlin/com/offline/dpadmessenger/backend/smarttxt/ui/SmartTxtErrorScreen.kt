@@ -34,6 +34,7 @@ fun SmartTxtErrorScreen(
     modifier: Modifier = Modifier,
 ) {
     val retryFr = remember { FocusRequester() }
+    LaunchedEffect(message) { com.offline.dpadmessenger.backend.core.analytics.Analytics.trackError(source = "smart_txt", message = message) }
     LaunchedEffect(Unit) {
         repeat(10) {
             if (runCatching { retryFr.requestFocus() }.isSuccess) return@LaunchedEffect
