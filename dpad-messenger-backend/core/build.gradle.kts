@@ -29,5 +29,12 @@ dependencies {
     api("androidx.core:core-ktx:1.12.0")
     api("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 
+    // Mixpanel product analytics (see analytics/Analytics.kt). `api` so the
+    // launcher, which reaches :core only transitively through the backends, can
+    // call MixpanelAPI-typed helpers without declaring its own copy. Pinned to
+    // 8.13.0 rather than 8.14.0 (published 3 Dec 2026) to stay off a release
+    // that hasn't had time to shake out.
+    api("com.mixpanel.android:mixpanel-android:8.13.0")
+
     testImplementation("junit:junit:4.13.2")
 }

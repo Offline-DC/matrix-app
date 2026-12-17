@@ -292,12 +292,80 @@ pub fn error_action(tracked: bool, already_delivered: bool, from_self: bool) -> 
     ReceiptAction::MarkFailed
 }
 
+// ---------------------------------------------------------------------------
+// Default send-from handle
+// ---------------------------------------------------------------------------
+
+/// The handle a NEW conversation is sent from: the user's chosen default if it is still
+/// registered, else the first registered PHONE number, else whatever is registered.
+///
+/// Why phone-first rather than `handles.first()`, which this used to be: rustpush's
+/// `get_handles()` lists the Apple ID email before the number (field log, 10 Dec:
+/// `handles=["mailto:…", "tel:+1…"]`). The chosen default only lives in memory and is
+/// pushed from Kotlin when the Smart Txt UI composes, so a cold start, a sign-out and
+/// back in, or a send before the UI ever opened ran with no default at all, and every
+/// new thread went out from the EMAIL. The recipient then saw the flip as an email
+/// address in a separate thread from the user's phone number. Kotlin's own fallback
+/// (`SmartTxtApp`'s `defaultHandle`) and the handle picker already prefer the first
+/// `tel:` handle, so this makes the native fallback agree with what Settings shows.
+pub fn default_send_handle(preferred: &str, handles: &[String]) -> Option<String> {
+    if !preferred.is_empty() && handles.iter().any(|h| h == preferred) {
+        return Some(preferred.to_string());
+    }
+    handles
+        .iter()
+        .find(|h| h.starts_with("tel:"))
+        .or_else(|| handles.first())
+        .cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn set(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn list(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    // -- default send handle --------------------------------------------------
+
+    #[test]
+    fn no_chosen_default_sends_from_the_phone_number_even_when_email_is_listed_first() {
+        let handles = list(&["mailto:me@example.com", "tel:+15555550100"]);
+        assert_eq!(default_send_handle("", &handles).as_deref(), Some("tel:+15555550100"));
+    }
+
+    #[test]
+    fn a_chosen_email_default_is_honoured() {
+        let handles = list(&["mailto:me@example.com", "tel:+15555550100"]);
+        assert_eq!(
+            default_send_handle("mailto:me@example.com", &handles).as_deref(),
+            Some("mailto:me@example.com")
+        );
+    }
+
+    #[test]
+    fn a_default_that_is_no_longer_registered_falls_back_to_the_phone_number() {
+        let handles = list(&["mailto:me@example.com", "tel:+15555550100"]);
+        assert_eq!(
+            default_send_handle("tel:+15555550199", &handles).as_deref(),
+            Some("tel:+15555550100")
+        );
+    }
+
+    #[test]
+    fn an_email_only_account_sends_from_its_email() {
+        let handles = list(&["mailto:me@example.com"]);
+        assert_eq!(default_send_handle("", &handles).as_deref(), Some("mailto:me@example.com"));
+    }
+
+    #[test]
+    fn no_registered_handles_means_no_send_handle() {
+        assert_eq!(default_send_handle("tel:+15555550100", &[]), None);
     }
 
     // -- routing ------------------------------------------------------------

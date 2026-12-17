@@ -42,7 +42,7 @@ internal fun ReportErrorButton(
         onClick = {
             if (!reporting) {
                 reporting = true
-                Toast.makeText(context, "Reporting error to support...", Toast.LENGTH_SHORT).show()
+                com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(context, "Reporting error to support...", Toast.LENGTH_SHORT).show()
                 scope.launch {
                     val result = withContext(Dispatchers.IO) {
                         SmartTxtLogExporter.export(context.applicationContext)
@@ -52,7 +52,7 @@ internal fun ReportErrorButton(
                         onSuccess = { ref -> "Report sent to support. Reference: $ref" },
                         onFailure = { e -> "Couldn't send report: ${e.message ?: "unknown error"}" },
                     )
-                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    com.offline.dpadmessenger.backend.core.analytics.TrackedToast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 }
             }
         },

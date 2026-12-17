@@ -163,6 +163,9 @@ private fun SmartTxtConnectScreen(
 
 @Composable
 private fun ErrorScreen(message: String, vm: AppViewModel) {
+    androidx.compose.runtime.LaunchedEffect(message) {
+        com.offline.dpadmessenger.backend.core.analytics.Analytics.trackError(source = "dpad_messenger", message = message)
+    }
     Box(modifier = Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(text = message, style = MaterialTheme.typography.bodyLarge)
