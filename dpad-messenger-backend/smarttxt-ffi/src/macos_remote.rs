@@ -320,6 +320,7 @@ impl OSConfig for MacOSConfigRemote {
         let body = self.hw_config_body()?;
         log::info!("nac: [2/5] POST {NAC_BASE_URL}/nac/create (hw body {} bytes)…", body.len());
         let create = REQWEST.post(format!("{NAC_BASE_URL}/nac/create"))
+            .header(omnisette::SERVER_AUTH_HEADER, omnisette::server_auth_token())
             .header("X-Absinthe-Cert-Chain", base64_encode(&certs))
             .header("Content-Type", "application/octet-stream")
             .timeout(NET_TIMEOUT)
@@ -355,6 +356,7 @@ impl OSConfig for MacOSConfigRemote {
         //    The response body IS the validation data.
         log::info!("nac: [5/5] POST {NAC_BASE_URL}{} (sign)…", create.sign_url);
         let signed = REQWEST.post(format!("{NAC_BASE_URL}{}", create.sign_url))
+            .header(omnisette::SERVER_AUTH_HEADER, omnisette::server_auth_token())
             .header("Content-Type", "application/octet-stream")
             .timeout(NET_TIMEOUT)
             .body(session_info)
