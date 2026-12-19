@@ -442,6 +442,25 @@ class RustPushBridge(
                 lower.contains("anisette") || lower.contains("provision") ->
                     "Couldn't reach the activation server$httpHint. This is usually a temporary " +
                         "server-side problem — wait a moment and try again."
+                // matrix-app#55 (Dec 2026): Apple's sign-in endpoint (gsa.apple.com) answered
+                // with an HTML page instead of a plist. rustpush's icloud-auth parse_response()
+                // doesn't check the status, so the serde error "Failed to parse a plist
+                // Serde(\"invalid type: string \\\"<html>\\\", expected a map\")" reached the card
+                // verbatim. Seen on four phones in one day: two on a network whose DNS and Apple
+                // connections were failing (a captive portal or filter answering instead of
+                // Apple), two right after 5-7 wrong-password attempts in a row (Apple
+                // throttling). The copy leads with switching network, because that fixes the
+                // first case immediately and waiting does nothing for it; then waiting, for the
+                // second. Kept short so it fits the 240x320 card with the detail. Matched only
+                // together with the plist failure, so "<html" anywhere else can't trigger it.
+                // Sits above the timeout branch so a page that mentions "timeout" still gets
+                // this copy.
+                lower.contains("failed to parse a plist") &&
+                    (lower.contains("<html") || lower.contains("doctype html")) ->
+                    "Apple sent back a web page instead of signing you in. On Wi-Fi? Switch to " +
+                        "mobile data or another Wi-Fi and try once. Otherwise wait at least 15 " +
+                        "minutes, then sign in once with the right password. " +
+                        "(Technical detail: ${technicalTail(r)})"
                 lower.contains("timed out") || lower.contains("timeout") ->
                     "The server took too long to respond$httpHint. Check your connection and try again."
                 // Oct 2026: four customers (Connor and three others) could not sign in, and
