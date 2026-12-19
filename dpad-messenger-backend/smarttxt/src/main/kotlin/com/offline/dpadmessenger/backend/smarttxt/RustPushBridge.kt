@@ -439,6 +439,26 @@ class RustPushBridge(
                 // drop, which fall through to the timeout/connection branches below.
                 lower.contains("bad 2fa code") ->
                     "That verification code didn't work. Request a new code and try again."
+                // matrix-app#38: Apple accepts the Apple ID and password, then refuses the
+                // account step with its own reason "Cannot create another iCloud account
+                // with this device". It arrives wrapped in rustpush's login_apple_delegates
+                // text ("Failed to authenticate. Try logging in to account.apple.com to fix
+                // your Apple Account or create a new one: Some(…)"), matched no branch, and
+                // so the card showed Apple's "create a new one" advice through the fallback.
+                // A new Apple ID is the wrong fix for our customers. The cause isn't settled
+                // (Apple's per-device iCloud allowance, possibly on a device identity shared
+                // across phones; see the issue). A teammate saw it clear once on a retry, but
+                // every retry is a full sign-in (new 2FA prompt, another request from an
+                // identity Apple just refused), so, like the 6009 branch, the copy steers
+                // away from repeated retries: one try later, then support. No raw tail: the
+                // first 120 characters of the raw text are Apple's "create a new one"
+                // advice, so a short fixed tag lets support recognise it instead. It sits
+                // near the top because the raw text also contains "authenticate" and
+                // "account", which later branches may grow to match.
+                lower.contains("cannot create another icloud account") ->
+                    "Apple won't set up iMessage on this phone right now. Please try once more " +
+                        "later today. If you see this again, don't keep retrying: email " +
+                        "support@dumb.co and we'll help. (Technical detail: iCloud device limit)"
                 lower.contains("anisette") || lower.contains("provision") ->
                     "Couldn't reach the activation server$httpHint. This is usually a temporary " +
                         "server-side problem — wait a moment and try again."
