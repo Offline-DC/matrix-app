@@ -1,6 +1,7 @@
 package com.offline.dpadmessenger.backend.smarttxt
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -84,6 +85,50 @@ class RustPushBridgeLoginErrorTest {
         assertEquals(
             "Couldn't connect to Apple's servers. Check your internet connection and try again.",
             RustPushBridge.humanizeLoginError("apns connect failed"),
+        )
+    }
+
+    // matrix-app#55: Apple's sign-in server (or a Wi-Fi standing in for it) answered with
+    // an HTML page, rustpush failed to parse it as a plist, and the card showed that serde
+    // error verbatim. The exact string is copied from a Dec 18 smart txt export.
+    private val htmlReply =
+        "login_email_pass: Failed to parse a plist Serde(\"invalid type: string \\\"<html>\\\", expected a map\")"
+
+    @Test
+    fun `an html reply from Apple's sign-in server maps to the web-page message`() {
+        val shown = RustPushBridge.humanizeLoginError(htmlReply)
+        assertTrue(shown, shown.startsWith("Apple sent back a web page instead of signing you in."))
+        // Network first (fixes the captive-portal case now), then waiting (the throttled case).
+        assertTrue(shown, shown.indexOf("mobile data") in 0 until shown.indexOf("wait at least 15 minutes"))
+        // Short enough for the 240x320 card: the advice itself stays under ~200 characters.
+        assertTrue(shown, shown.substringBefore(" (Technical detail:").length <= 200)
+        // The raw text stays on the card, after the advice, so support can still recognise it.
+        assertTrue(shown, shown.endsWith("(Technical detail: ${htmlReply.take(120).replace(Regex("\\s+"), " ")})"))
+    }
+
+    @Test
+    fun `an html reply is matched case-insensitively and only together with the plist parse failure`() {
+        val upper = RustPushBridge.humanizeLoginError("login_email_pass: Failed to parse a plist Serde(\"<HTML><HEAD>\")")
+        assertTrue(upper, upper.startsWith("Apple sent back a web page"))
+        val doctype = RustPushBridge.humanizeLoginError("login_email_pass: Failed to parse a plist Serde(\"<!DOCTYPE html>\")")
+        assertTrue(doctype, doctype.startsWith("Apple sent back a web page"))
+        // A plist parse failure that is NOT an html page keeps the generic fallback.
+        assertEquals(
+            "Sign-in failed. (Technical detail: login_email_pass: Failed to parse a plist Serde(\"unexpected eof\"))",
+            RustPushBridge.humanizeLoginError("login_email_pass: Failed to parse a plist Serde(\"unexpected eof\")"),
+        )
+    }
+
+    @Test
+    fun `an html reply is not a terminal failure`() {
+        assertFalse(SmartTxtRepository.isTerminalFailure(htmlReply))
+    }
+
+    @Test
+    fun `wrong-password errors are unchanged by the html branch`() {
+        assertEquals(
+            "Sign-in failed. (Technical detail: login_email_pass: Enter the correct password for this Apple Account. (-22406))",
+            RustPushBridge.humanizeLoginError("login_email_pass: Enter the correct password for this Apple Account. (-22406)"),
         )
     }
 
