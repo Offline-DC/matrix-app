@@ -442,6 +442,24 @@ class RustPushBridge(
                 lower.contains("anisette") || lower.contains("provision") ->
                     "Couldn't reach the activation server$httpHint. This is usually a temporary " +
                         "server-side problem — wait a moment and try again."
+                // matrix-app#55 (Dec 2026): Apple's sign-in endpoint (gsa.apple.com) sometimes
+                // answers with an HTML error page (a 500) instead of a plist. That surfaced as
+                // the raw serde error "Failed to parse a plist Serde(\"invalid type: string
+                // \\\"<html>\\\", expected a map\")". Checked with Tae (Dec 20): it's a brief
+                // blip on Apple's side, and tapping sign in again a few seconds later goes
+                // through. So the copy says exactly that, and if it persists, points at the
+                // screen's "report" soft key (sends the logs to support) and asks them to reach out. Newer rustpush (apple-private-apis#3)
+                // words the detail as "Failed to parse a plist: Apple's sign-in server answered
+                // HTTP 500 with a web page (<html> …)", and it still matches here. Matched only
+                // together with the plist failure, so "<html" anywhere else can't trigger it.
+                // Sits above the timeout branch so a page that mentions "timeout" still gets
+                // this copy.
+                lower.contains("failed to parse a plist") &&
+                    (lower.contains("<html") || lower.contains("doctype html")) ->
+                    "Apple's sign-in server had a hiccup. Wait a few seconds and try again. " +
+                        "If it keeps happening, check your internet connection, then press " +
+                        "report and reach out to us. " +
+                        "(Technical detail: ${technicalTail(r)})"
                 lower.contains("timed out") || lower.contains("timeout") ->
                     "The server took too long to respond$httpHint. Check your connection and try again."
                 // Oct 2026: four customers (Connor and three others) could not sign in, and
