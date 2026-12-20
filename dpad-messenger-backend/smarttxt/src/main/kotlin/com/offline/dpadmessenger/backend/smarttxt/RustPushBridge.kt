@@ -447,7 +447,8 @@ class RustPushBridge(
                 // the raw serde error "Failed to parse a plist Serde(\"invalid type: string
                 // \\\"<html>\\\", expected a map\")". Checked with Tae (Dec 20): it's a brief
                 // blip on Apple's side, and tapping sign in again a few seconds later goes
-                // through. So the copy says exactly that. Newer rustpush (apple-private-apis#3)
+                // through. So the copy says exactly that, and if it persists, points at the
+                // screen's "report" soft key (sends the logs to support) and asks them to reach out. Newer rustpush (apple-private-apis#3)
                 // words the detail as "Failed to parse a plist: Apple's sign-in server answered
                 // HTTP 500 with a web page (<html> …)", and it still matches here. Matched only
                 // together with the plist failure, so "<html" anywhere else can't trigger it.
@@ -456,7 +457,8 @@ class RustPushBridge(
                 lower.contains("failed to parse a plist") &&
                     (lower.contains("<html") || lower.contains("doctype html")) ->
                     "Apple's sign-in server had a hiccup. Wait a few seconds and try again. " +
-                        "If it keeps happening, check your internet connection. " +
+                        "If it keeps happening, check your internet connection, then press " +
+                        "report and reach out to us. " +
                         "(Technical detail: ${technicalTail(r)})"
                 lower.contains("timed out") || lower.contains("timeout") ->
                     "The server took too long to respond$httpHint. Check your connection and try again."
