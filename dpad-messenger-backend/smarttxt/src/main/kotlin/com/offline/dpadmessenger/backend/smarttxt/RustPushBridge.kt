@@ -447,19 +447,23 @@ class RustPushBridge(
                 // the raw serde error "Failed to parse a plist Serde(\"invalid type: string
                 // \\\"<html>\\\", expected a map\")". Checked with Tae (Dec 20): it's a brief
                 // blip on Apple's side, and tapping sign in again a few seconds later goes
-                // through. So the copy says exactly that, and if it persists, points at the
-                // screen's "report" soft key (sends the logs to support) and asks them to reach out. Newer rustpush (apple-private-apis#3)
+                // through. Jack hit it on Dec 20 (v7.19.0-beta.1): HTTP 503 "Service Temporarily
+                // Unavailable" twice, then signed in on the third try. So the copy says to retry a
+                // few times, and if it persists, points at the screen's "report" soft key (sends
+                // the logs to support). No "(Technical detail: …)" on this card: the raw error is
+                // already logged by the sign-in path ("sign-in: authenticate failed: …") and goes
+                // out with "report", so it only cluttered a message we now fully understand.
+                // Newer rustpush (apple-private-apis#3)
                 // words the detail as "Failed to parse a plist: Apple's sign-in server answered
-                // HTTP 500 with a web page (<html> …)", and it still matches here. Matched only
+                // HTTP 503 with a web page (<html> …)", and it still matches here. Matched only
                 // together with the plist failure, so "<html" anywhere else can't trigger it.
                 // Sits above the timeout branch so a page that mentions "timeout" still gets
                 // this copy.
                 lower.contains("failed to parse a plist") &&
                     (lower.contains("<html") || lower.contains("doctype html")) ->
-                    "Apple's sign-in server had a hiccup. Wait a few seconds and try again. " +
-                        "If it keeps happening, check your internet connection, then press " +
-                        "report and reach out to us. " +
-                        "(Technical detail: ${technicalTail(r)})"
+                    "Apple's sign-in server is busy right now. Wait a few seconds and try " +
+                        "again. It can take a few tries. If it still won't sign in, press report " +
+                        "and reach out to us."
                 lower.contains("timed out") || lower.contains("timeout") ->
                     "The server took too long to respond$httpHint. Check your connection and try again."
                 // Oct 2026: four customers (Connor and three others) could not sign in, and
