@@ -97,9 +97,9 @@ class RustPushBridgeLoginErrorTest {
     @Test
     fun `an html reply from Apple's sign-in server maps to the web-page message`() {
         val shown = RustPushBridge.humanizeLoginError(htmlReply)
-        assertTrue(shown, shown.startsWith("Apple sent back a web page instead of signing you in."))
-        // Network first (fixes the captive-portal case now), then waiting (the throttled case).
-        assertTrue(shown, shown.indexOf("mobile data") in 0 until shown.indexOf("wait at least 15 minutes"))
+        // A brief Apple-side blip (Tae, Dec 20): tell them to just try again in a few seconds.
+        assertTrue(shown, shown.startsWith("Apple's sign-in server had a hiccup. Wait a few seconds and try again."))
+        assertFalse(shown, shown.contains("15 minutes"))
         // Short enough for the 240x320 card: the advice itself stays under ~200 characters.
         assertTrue(shown, shown.substringBefore(" (Technical detail:").length <= 200)
         // The raw text stays on the card, after the advice, so support can still recognise it.
@@ -109,14 +109,24 @@ class RustPushBridgeLoginErrorTest {
     @Test
     fun `an html reply is matched case-insensitively and only together with the plist parse failure`() {
         val upper = RustPushBridge.humanizeLoginError("login_email_pass: Failed to parse a plist Serde(\"<HTML><HEAD>\")")
-        assertTrue(upper, upper.startsWith("Apple sent back a web page"))
+        assertTrue(upper, upper.startsWith("Apple's sign-in server had a hiccup."))
         val doctype = RustPushBridge.humanizeLoginError("login_email_pass: Failed to parse a plist Serde(\"<!DOCTYPE html>\")")
-        assertTrue(doctype, doctype.startsWith("Apple sent back a web page"))
+        assertTrue(doctype, doctype.startsWith("Apple's sign-in server had a hiccup."))
         // A plist parse failure that is NOT an html page keeps the generic fallback.
         assertEquals(
             "Sign-in failed. (Technical detail: login_email_pass: Failed to parse a plist Serde(\"unexpected eof\"))",
             RustPushBridge.humanizeLoginError("login_email_pass: Failed to parse a plist Serde(\"unexpected eof\")"),
         )
+    }
+
+    @Test
+    fun `the newer rustpush wording with the HTTP status gets the same message and keeps the status`() {
+        // apple-private-apis#3 names the status and page title instead of the serde error.
+        val newer = "login_email_pass: Failed to parse a plist: Apple's sign-in server answered HTTP 500 " +
+            "with a web page (<html> \"500 Internal Server Error\") instead of a plist"
+        val shown = RustPushBridge.humanizeLoginError(newer)
+        assertTrue(shown, shown.startsWith("Apple's sign-in server had a hiccup. Wait a few seconds and try again."))
+        assertTrue(shown, shown.contains("HTTP 500"))
     }
 
     @Test
