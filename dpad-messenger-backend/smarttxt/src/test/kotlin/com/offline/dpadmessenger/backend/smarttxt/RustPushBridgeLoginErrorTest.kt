@@ -100,6 +100,8 @@ class RustPushBridgeLoginErrorTest {
         // A brief Apple-side blip (Tae, Dec 20): tell them to just try again in a few seconds.
         assertTrue(shown, shown.startsWith("Apple's sign-in server had a hiccup. Wait a few seconds and try again."))
         assertFalse(shown, shown.contains("15 minutes"))
+        // If it persists: check the connection, then use the screen's "report" soft key and reach out.
+        assertTrue(shown, shown.contains("If it keeps happening, check your internet connection, then press report and reach out to us."))
         // Short enough for the 240x320 card: the advice itself stays under ~200 characters.
         assertTrue(shown, shown.substringBefore(" (Technical detail:").length <= 200)
         // The raw text stays on the card, after the advice, so support can still recognise it.
