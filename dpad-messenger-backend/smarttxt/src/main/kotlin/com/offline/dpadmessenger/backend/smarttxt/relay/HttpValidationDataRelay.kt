@@ -10,6 +10,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import com.offline.dpadmessenger.backend.core.net.TrafficTags
 
 /**
  * HTTP client for a real validation-data relay — the integration point for the
@@ -90,6 +91,7 @@ class HttpValidationDataRelay(
         val JSON = "application/json; charset=utf-8".toMediaType()
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+            .socketFactory(TrafficTags.socketFactory(TrafficTags.SMART_TXT))
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .build()

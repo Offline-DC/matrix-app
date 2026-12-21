@@ -32,6 +32,7 @@ import okhttp3.WebSocketListener
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import com.offline.dpadmessenger.backend.core.net.TrafficTags
 
 /**
  * The REAL SmartTxt transport: a JSON-over-WebSocket client to the relay
@@ -372,6 +373,7 @@ class RelayWebSocketTransport(
         private const val PING_INTERVAL_MS = 25_000L
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+            .socketFactory(TrafficTags.socketFactory(TrafficTags.SMART_TXT))
             .connectTimeout(15, TimeUnit.SECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS)

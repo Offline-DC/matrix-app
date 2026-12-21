@@ -28,6 +28,7 @@ import java.security.spec.PKCS8EncodedKeySpec
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
+import com.offline.dpadmessenger.backend.core.net.TrafficTags
 
 /**
  * The authenticated Google Messages session — the live connection to the
@@ -65,6 +66,7 @@ internal class GoogleMessagesSessionClient(
      *  stream is supposed to stay open — and `callTimeout` is therefore also
      *  unset, so a request on this client can block forever. */
     private val http = OkHttpClient.Builder()
+        .socketFactory(TrafficTags.socketFactory(TrafficTags.GOOGLE_MESSAGES))
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS) // long-poll: no read timeout
         .build()
@@ -92,6 +94,7 @@ internal class GoogleMessagesSessionClient(
      * [GMGaiaPairing] already keeps a second client for exactly this reason.
      */
     private val httpRpc = OkHttpClient.Builder()
+        .socketFactory(TrafficTags.socketFactory(TrafficTags.GOOGLE_MESSAGES))
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
