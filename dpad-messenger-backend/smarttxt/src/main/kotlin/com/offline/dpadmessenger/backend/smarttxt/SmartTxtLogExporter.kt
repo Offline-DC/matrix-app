@@ -17,6 +17,7 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import com.offline.dpadmessenger.backend.core.net.TrafficTags
 
 /**
  * "Export logs" for Smart Txt: zips the [SmartTxtLogRing] window and uploads it
@@ -51,6 +52,7 @@ internal object SmartTxtLogExporter {
     private val ZIP_TYPE = "application/zip".toMediaType()
 
     private val httpClient = OkHttpClient.Builder()
+        .socketFactory(TrafficTags.socketFactory(TrafficTags.SMART_TXT))
         .connectTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)

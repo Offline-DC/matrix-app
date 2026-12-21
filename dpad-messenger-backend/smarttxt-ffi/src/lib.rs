@@ -251,7 +251,7 @@ fn login_state_name(s: &LoginState) -> &'static str {
 // than by trying to provoke an IDS failure on a handset at the exact moment of a send.
 mod send_policy;
 use send_policy::{
-    delivered_action, error_action, rate_limited_message, reconcile_action, route_for,
+    default_send_handle, delivered_action, error_action, rate_limited_message, reconcile_action, route_for,
     sms_confirm_action, BlockReason, LookupOutcome, ReceiptAction, ReconcileAction, RouteKind,
 };
 
@@ -730,6 +730,38 @@ fn load_thread_handles(dir: &str) -> std::collections::HashMap<String, String> {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
+/// The "start new messages from" default, persisted. It used to live only in
+/// `AppState::send_handle`, pushed from Kotlin when the Smart Txt UI composed, so after
+/// a process restart every send made before the UI opened (and every send after a
+/// sign-out and back in, which resets AppState) had no default and fell back to
+/// whatever rustpush listed first — the Apple ID email. Loaded in nativeInit;
+/// deleted by nativeLogout with the rest of the login.
+fn send_handle_path(dir: &str) -> PathBuf {
+    Path::new(dir).join("send_handle")
+}
+fn load_send_handle(dir: &str) -> String {
+    std::fs::read_to_string(send_handle_path(dir))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+fn save_send_handle(dir: &str, handle: &str) {
+    if dir.is_empty() {
+        return; // before nativeInit: nowhere to write; Kotlin re-pushes on UI entry
+    }
+    let path = send_handle_path(dir);
+    let res = if handle.is_empty() {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
+    } else {
+        std::fs::write(&path, handle)
+    };
+    if let Err(e) = res {
+        log::warn!("persist send_handle failed: {e}");
+    }
+}
+
 fn save_thread_handles(dir: &str, map: &std::collections::HashMap<String, String>) {
     match serde_json::to_vec(map) {
         Ok(json) => {
@@ -1910,6 +1942,13 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
     let mut s = st();
     s.files_dir = dir.clone();
     s.thread_handles = load_thread_handles(&dir);
+    // Only adopt the saved default if Kotlin hasn't already pushed one this process.
+    if s.send_handle.is_empty() {
+        s.send_handle = load_send_handle(&dir);
+        if !s.send_handle.is_empty() {
+            log::info!("nativeInit: restored send handle {}", log_handle(&s.send_handle));
+        }
+    }
     // Group identities (gid → members + name), plus the members→gid reverse index
     // rebuilt from them, so replies to existing groups thread correctly after a restart.
     s.group_meta = load_group_meta(&dir);
@@ -2152,7 +2191,7 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
     // went out to nowhere and the iPhone's 6.8 could be told "allowed" falsely
     // (9 Nov forwarding investigation).
     SMS_ACTIVE.store(false, Ordering::SeqCst);
-    for f in ["config.plist", "keystore.plist", "creds.json", "id_cache.plist", "sms_active"] {
+    for f in ["config.plist", "keystore.plist", "creds.json", "id_cache.plist", "sms_active", "send_handle"] {
         match std::fs::remove_file(Path::new(&dir).join(f)) {
             Ok(()) => log::info!("nativeLogout: deleted {f}"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -4782,13 +4821,11 @@ async fn send_enable_messages_in_icloud(client: &Arc<IMClient>, why: &str) {
 }
 
 /// The user's chosen send-from handle if it's still one of their registered
-/// handles, else the first registered handle.
+/// handles, else the first registered phone number, else the first handle. See
+/// [`default_send_handle`] for why "first handle" alone sent from the email.
 fn pick_send_handle(handles: &[String]) -> Option<String> {
     let preferred = st().send_handle.clone();
-    if !preferred.is_empty() && handles.iter().any(|h| h == &preferred) {
-        return Some(preferred);
-    }
-    handles.first().cloned()
+    default_send_handle(&preferred, handles)
 }
 
 /// Record that conversation `chat_guid` transmits from `handle`. No-op if unchanged;
@@ -5070,7 +5107,14 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
 ) {
     let h = jstr(&mut env, &handle);
     log::info!("nativeSetSendHandle: {}", log_handle(&h));
-    st().send_handle = h;
+    // Always write, even when unchanged: a push that lands before nativeInit has no
+    // files_dir yet, and skipping "unchanged" re-pushes would then never persist it.
+    let dir = {
+        let mut s = st();
+        s.send_handle = h.clone();
+        s.files_dir.clone()
+    };
+    save_send_handle(&dir, &h);
 }
 
 /// Seed the identity of an app-CREATED group so its sends thread correctly. The Kotlin

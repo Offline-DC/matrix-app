@@ -12,6 +12,7 @@ import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+import com.offline.dpadmessenger.backend.core.net.TrafficTags
 
 /**
  * Builds an [OkHttpClient] whose [X509TrustManager] trusts both Android's
@@ -65,6 +66,7 @@ object SignalTrust {
             else -> SSLContext.getInstance("TLS", provider)
         }.apply { init(null, arrayOf(trustManager), SecureRandom()) }
         return OkHttpClient.Builder()
+            .socketFactory(TrafficTags.socketFactory(TrafficTags.SIGNAL))
             .sslSocketFactory(sslContext.socketFactory, trustManager)
             .build()
     }

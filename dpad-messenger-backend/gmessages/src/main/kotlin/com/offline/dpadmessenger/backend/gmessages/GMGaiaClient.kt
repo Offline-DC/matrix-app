@@ -13,6 +13,7 @@ import java.security.spec.ECGenParameterSpec
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.TimeUnit
+import com.offline.dpadmessenger.backend.core.net.TrafficTags
 
 /**
  * Phase 2 of the GAIA / cookie-auth port (runs on the flip phone with the
@@ -33,6 +34,7 @@ class GMGaiaClient(context: Context) {
     private val appContext = context.applicationContext
     private val store = GoogleMessagesAccountStore(appContext)
     private val http = OkHttpClient.Builder()
+        .socketFactory(TrafficTags.socketFactory(TrafficTags.GOOGLE_MESSAGES))
         .callTimeout(30, TimeUnit.SECONDS)
         .build()
 
