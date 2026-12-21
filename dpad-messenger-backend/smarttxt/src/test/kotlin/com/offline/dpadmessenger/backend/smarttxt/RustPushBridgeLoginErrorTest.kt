@@ -98,7 +98,7 @@ class RustPushBridgeLoginErrorTest {
     fun `an html reply from Apple's sign-in server maps to the web-page message`() {
         val shown = RustPushBridge.humanizeLoginError(htmlReply)
         // A brief Apple-side blip (Tae, Dec 20; Jack hit a 503 twice, then signed in on the 3rd try).
-        assertEquals("Apple's sign-in server is busy right now. Wait a few seconds and try again. It can take a few tries. If it still won't sign in, press report and reach out to us.", shown)
+        assertEquals("Apple's sign-in server is busy right now. Wait a few minutes and try again. It can take a few tries. If it still won't sign in, press report and reach out to us.", shown)
         // No raw technical text on this card: it's logged and goes out with "report".
         assertFalse(shown, shown.contains("Technical detail") || shown.contains("plist") || shown.contains("<html"))
         assertFalse(shown, shown.contains("15 minutes"))
