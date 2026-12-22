@@ -11,6 +11,7 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import com.offline.dpadmessenger.backend.core.net.TrafficTags
 
 /**
  * Phase 3 of the GAIA / cookie-auth port: the UKey2 emoji-match handshake.
@@ -48,6 +49,7 @@ class GMGaiaPairing(
 
     // Long-poll client: no read/call timeout (ReceiveMessages hangs open).
     private val http = OkHttpClient.Builder()
+        .socketFactory(TrafficTags.socketFactory(TrafficTags.GOOGLE_MESSAGES))
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .callTimeout(0, TimeUnit.MILLISECONDS)
@@ -56,6 +58,7 @@ class GMGaiaPairing(
     // Send client: finite timeouts so a stalled SendMessage POST can never hang
     // the whole handshake (the long-poll delivers the real response separately).
     private val httpSend = OkHttpClient.Builder()
+        .socketFactory(TrafficTags.socketFactory(TrafficTags.GOOGLE_MESSAGES))
         .connectTimeout(30, TimeUnit.SECONDS)
         .callTimeout(30, TimeUnit.SECONDS)
         .build()
