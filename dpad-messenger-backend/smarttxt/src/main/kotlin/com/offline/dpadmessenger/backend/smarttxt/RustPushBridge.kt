@@ -7,6 +7,8 @@ import com.offline.dpadmessenger.backend.smarttxt.absinthe.AbsintheStub
 import com.offline.dpadmessenger.backend.smarttxt.absinthe.AbsintheUnavailableException
 import com.offline.dpadmessenger.backend.smarttxt.relay.RelayException
 import com.offline.dpadmessenger.backend.smarttxt.relay.ValidationDataRelay
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -39,6 +41,45 @@ class RustPushBridge(
     val inbound: SharedFlow<BridgeEvent> = _inbound.asSharedFlow()
 
     @Volatile private var apnsConnected = false
+
+    /**
+     * The native calls [registerWithLogin] makes, behind one seam so a JVM test can drive
+     * the real sign-in function — its cancel handling included — without the `.so`
+     * (Offline-DC/matrix-app#27). Production always uses [NativeSignIn].
+     */
+    internal interface SignInNative {
+        val available: Boolean
+        fun isConnected(): Boolean
+        fun logout()
+        fun connectApns(): Boolean
+        fun authenticate(appleId: String, password: String): String
+        fun submitFsa(
+            challenge: String, clientData: String, signatureData: String, authenticatorData: String,
+            credentialId: String, userHandle: String, rpId: String,
+        ): String
+        fun submit2fa(code: String): String
+        fun register(appleId: String): String
+    }
+
+    private inner class NativeSignIn : SignInNative {
+        override val available: Boolean get() = NATIVE_AVAILABLE
+        override fun isConnected() = RustPushNative.nativeIsConnected()
+        override fun logout() = RustPushNative.runCatchingNativeLogout()
+        override fun connectApns() = this@RustPushBridge.connectApns()
+        override fun authenticate(appleId: String, password: String) =
+            RustPushNative.nativeAuthenticate(appleId, password)
+        override fun submitFsa(
+            challenge: String, clientData: String, signatureData: String, authenticatorData: String,
+            credentialId: String, userHandle: String, rpId: String,
+        ) = RustPushNative.nativeSubmitFsa(
+            challenge, clientData, signatureData, authenticatorData, credentialId, userHandle, rpId,
+        )
+        override fun submit2fa(code: String) = RustPushNative.nativeSubmit2fa(code)
+        override fun register(appleId: String) = RustPushNative.nativeRegister(appleId)
+    }
+
+    @VisibleForTesting
+    internal var signInNative: SignInNative = NativeSignIn()
 
     // ---- lifecycle ----------------------------------------------------------
 
@@ -194,18 +235,30 @@ class RustPushBridge(
         twoFactorProvider: (suspend () -> String?)?,
         fsaProvider: (suspend (FsaChallenge) -> FsaResponse?)? = null,
     ): RegistrationResult {
-        if (!NATIVE_AVAILABLE) return RegistrationResult.Failure("native library not loaded")
-        return try {
+        val native = signInNative
+        if (!native.available) return RegistrationResult.Failure("native library not loaded")
+        // True once this call has wiped native login state to start from scratch.
+        var startedFresh = false
+        return guardSignIn(onLeftPartWay = {
+            // Left part-way (the screen went away on the 2FA / security-key step): a
+            // sign-in this call started from scratch leaves a half-open native login
+            // behind (APNs up, a pending Apple login, no registration), and a retry,
+            // seeing "connected", would skip the fresh-start logout and run on top of
+            // it. Put native back where this call found it — logged out. A session that
+            // was already live when we started is left alone (Offline-DC/matrix-app#27).
+            if (startedFresh) native.logout()
+        }) {
             // Fresh sign-in: wipe any stale/migrated login state FIRST so nativeConnect
             // activates a brand-new push key instead of resuming OpenBubbles' dangling
             // keystore refs (which fail APNs connect with KeyNotFound). Device identity is
             // kept. Skip only if we're already connected on a live (non-stale) session.
-            if (!RustPushNative.nativeIsConnected()) {
-                RustPushNative.runCatchingNativeLogout()
+            if (!native.isConnected()) {
+                native.logout()
+                startedFresh = true
             }
             // Through the funnel, not straight to the FFI — sign-in can overlap the
             // background-sync connect on a handset that was already registered.
-            if (!RustPushNative.nativeIsConnected() && !connectApns()) {
+            if (!native.isConnected() && !native.connectApns()) {
                 Log.w(TAG, "sign-in: nativeConnect failed (APNs)")
                 return RegistrationResult.Failure(
                     "Couldn't connect to Apple's servers. Check your internet connection and try again.")
@@ -214,11 +267,11 @@ class RustPushBridge(
             // provisioning (e.g. EndProvisioningError → ErrorGettingAnisette). Retry
             // the login once — which re-provisions, the same thing a manual re-tap
             // does — so it succeeds on the first Sign in.
-            var auth = json.parseToJsonElement(RustPushNative.nativeAuthenticate(appleId, password)).jsonObject
+            var auth = json.parseToJsonElement(native.authenticate(appleId, password)).jsonObject
             var authErr = auth["error"]?.jsonPrimitive?.content
             if (authErr != null && (authErr.contains("anisette", true) || authErr.contains("provision", true))) {
                 Log.w(TAG, "anisette provisioning failed; retrying login once: $authErr")
-                auth = json.parseToJsonElement(RustPushNative.nativeAuthenticate(appleId, password)).jsonObject
+                auth = json.parseToJsonElement(native.authenticate(appleId, password)).jsonObject
                 authErr = auth["error"]?.jsonPrimitive?.content
             }
             if (authErr != null) {
@@ -247,10 +300,10 @@ class RustPushBridge(
                 // Show the screen, relay the challenge to the companion, and wait for
                 // the companion's CTAP2 assertion (or null if the user backs out).
                 val response = fsaProvider.invoke(challenge)
-                    ?: return RegistrationResult.Failure("Sign-in cancelled.")
+                    ?: return RegistrationResult.Failure(SIGN_IN_CANCELLED)
                 // Submit the assertion to Apple; on success we fall through to register.
                 val verify = json.parseToJsonElement(
-                    RustPushNative.nativeSubmitFsa(
+                    native.submitFsa(
                         response.challenge,
                         response.clientData,
                         response.signatureData,
@@ -268,7 +321,7 @@ class RustPushBridge(
             if (auth["status"]?.jsonPrimitive?.content == "needs_2fa") {
                 val code = twoFactorProvider?.invoke()
                     ?: return RegistrationResult.Failure("A verification code is required to sign in.")
-                val verify = json.parseToJsonElement(RustPushNative.nativeSubmit2fa(code)).jsonObject
+                val verify = json.parseToJsonElement(native.submit2fa(code)).jsonObject
                 verify["error"]?.jsonPrimitive?.content?.let {
                     Log.w(TAG, "sign-in: 2FA verify failed: $it")
                     // Classify rather than assume a wrong code: a genuine bad code
@@ -278,10 +331,7 @@ class RustPushBridge(
                     return RegistrationResult.Failure(humanizeLoginError(it))
                 }
             }
-            parseRegisterResult(appleId, RustPushNative.nativeRegister(appleId))
-        } catch (e: Throwable) {
-            Log.w(TAG, "sign-in threw", e)
-            RegistrationResult.Failure(humanizeLoginError(e.message), e)
+            parseRegisterResult(appleId, native.register(appleId))
         }
     }
 
@@ -409,6 +459,52 @@ class RustPushBridge(
         /** True once `libsmarttxt_ffi.so` is bundled and loads. Auto-detected —
          *  no manual flag to flip. */
         val NATIVE_AVAILABLE: Boolean get() = RustPushNative.loaded
+
+        /** Shown when the user backs out of the security-key step, and recorded as the
+         *  REGISTER_FAIL detail when sign-in is left part-way (Offline-DC/matrix-app#27). */
+        internal const val SIGN_IN_CANCELLED = "Sign-in cancelled."
+
+        /**
+         * The try/catch around the whole of [registerWithLogin] (Offline-DC/matrix-app#27).
+         *
+         * Leaving sign-in part-way is not a sign-in error: the sign-in coroutine runs in
+         * the setup screen's `rememberCoroutineScope()`, so backing out, closing the lid
+         * or navigating away while it waits on the 2FA or security-key step cancels it.
+         * That used to be caught and shown/logged as "Sign-in failed. (Technical detail:
+         * rememberCoroutineScope left the composition)". Now [onLeftPartWay] rolls back
+         * what the sign-in started and the [CancellationException] is rethrown, so the
+         * cancellation reaches the caller (the repository rolls its status back) and
+         * nothing reports a failure to a screen that is gone.
+         *
+         * Any other throw becomes the [RegistrationResult.Failure] from [signInFailureFor];
+         * so does a `withTimeout` firing, which is a CancellationException too but a real
+         * failure that the user didn't cause. Inline so the body keeps its early `return`s
+         * from [registerWithLogin].
+         */
+        internal inline fun guardSignIn(
+            onLeftPartWay: () -> Unit = {},
+            body: () -> RegistrationResult,
+        ): RegistrationResult =
+            try {
+                body()
+            } catch (e: Throwable) {
+                if (isLeftPartWay(e)) {
+                    onLeftPartWay()
+                    throw e
+                }
+                signInFailureFor(e)
+            }
+
+        /** A cancellation of the sign-in itself, not a `withTimeout` inside it. Logs it. */
+        internal fun isLeftPartWay(e: Throwable): Boolean =
+            (e is CancellationException && e !is TimeoutCancellationException).also {
+                if (it) Log.i(TAG, "sign-in left part-way (cancelled): ${e.message}")
+            }
+
+        internal fun signInFailureFor(e: Throwable): RegistrationResult.Failure {
+            Log.w(TAG, "sign-in threw", e)
+            return RegistrationResult.Failure(humanizeLoginError(e.message), e)
+        }
 
         /**
          * Convert a raw native error — often deeply-nested Rust Debug output like
