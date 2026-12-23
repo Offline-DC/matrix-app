@@ -140,6 +140,44 @@ class RustPushBridgeLoginErrorTest {
         )
     }
 
+    // matrix-app#61 (Dec 2026): Apple's "this account needs to accept the ToS" reply fell
+    // through to the "Technical detail" fallback, whose 120-character cap cut the card off
+    // at "…or create a" — right before the only words that say what to do. This is the
+    // exact raw string from a customer log (v7.21.0, 2026-12-23).
+    private val tosReply =
+        "login_apple_delegates: Failed to authenticate. Try logging in to account.apple.com " +
+            "to fix your Apple Account or create a new one: Some(\"This account needs to " +
+            "accept the ToS\") MOBILEME_TERMS_OF_SERVICE_UPDATE"
+
+    private val tosMessage =
+        "Apple needs you to accept its new terms first. On your iPhone, update iOS and " +
+            "accept Apple's terms when asked, or sign in at account.apple.com and accept " +
+            "them there. Then sign in here again."
+
+    @Test
+    fun `Apple's accept-the-terms reply maps to the terms message`() {
+        assertEquals(tosMessage, RustPushBridge.humanizeLoginError(tosReply))
+    }
+
+    @Test
+    fun `the terms message names account apple com and is not a cut-off technical detail`() {
+        val msg = RustPushBridge.humanizeLoginError(tosReply)
+        assertTrue(msg.contains("account.apple.com"))
+        assertFalse(msg.contains("Technical detail"))
+    }
+
+    @Test
+    fun `the bare terms code and other casings get the terms message too`() {
+        assertEquals(tosMessage, RustPushBridge.humanizeLoginError("MOBILEME_TERMS_OF_SERVICE_UPDATE"))
+        assertEquals(tosMessage, RustPushBridge.humanizeLoginError("register: this account needs to ACCEPT THE TOS"))
+    }
+
+    @Test
+    fun `a failed-to-authenticate reply without the terms code is unchanged`() {
+        val raw = "login_apple_delegates: Failed to authenticate. Try logging in to account.apple.com"
+        assertEquals("Sign-in failed. (Technical detail: $raw)", RustPushBridge.humanizeLoginError(raw))
+    }
+
     @Test
     fun `an empty error maps to the plain retry message`() {
         assertEquals("Sign-in failed. Please try again.", RustPushBridge.humanizeLoginError(""))
@@ -181,6 +219,19 @@ class SmartTxtRepositoryTerminalFailureTest {
     @Test
     fun `a 6009 is still terminal`() {
         assertTrue(SmartTxtRepository.isTerminalFailure("Registration Error: temporarily disabled (6009)"))
+    }
+
+    @Test
+    fun `Apple's accept-the-terms reply is a terminal failure`() {
+        // matrix-app#61: only the user can accept Apple's terms, so Re-register must show
+        // the terms message rather than "still reconnecting in the background".
+        assertTrue(
+            SmartTxtRepository.isTerminalFailure(
+                "login_apple_delegates: Failed to authenticate. Try logging in to account.apple.com " +
+                    "to fix your Apple Account or create a new one: Some(\"This account needs to " +
+                    "accept the ToS\") MOBILEME_TERMS_OF_SERVICE_UPDATE",
+            ),
+        )
     }
 
     @Test
