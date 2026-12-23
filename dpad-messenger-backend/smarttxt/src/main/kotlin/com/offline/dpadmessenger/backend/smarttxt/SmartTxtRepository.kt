@@ -266,7 +266,7 @@ object SmartTxtRepository {
         if (mode == SmartTxtConfig.TransportMode.NATIVE) {
             if (!RustPushBridge.NATIVE_AVAILABLE) {
                 _nativeError.value = "iMessage engine isn't available on this device (the native library failed to load)."
-                Log.e(TAG, "create: native library not available")
+                Log.e(TAG, nativeMissingLogLine(RustPushNative.loadError))
                 return null
             }
             if (!ensureNativeInit(appContext)) {
@@ -1033,6 +1033,11 @@ object SmartTxtRepository {
     const val IDENTITY_MISSING_MESSAGE =
         "Can't start iMessage — the device identity (the “dumb” file) is missing or unreadable. " +
         "Reopen the app to run the OpenBubbles transfer (OpenBubbles must be installed and signed in), then try again."
+
+    /** The create() log line when the engine isn't loaded, with the load error appended
+     *  so the diagnostics ring (which IS capturing by then) records why (matrix-app#52). */
+    internal fun nativeMissingLogLine(loadError: String?): String =
+        "create: native library not available" + (loadError?.let { " — $it" } ?: "")
 
     /** nativeInit is only reached when the .so actually loaded. Blaming the identity for a
      *  missing native library sent us chasing a dumb file that was sitting right there. */
