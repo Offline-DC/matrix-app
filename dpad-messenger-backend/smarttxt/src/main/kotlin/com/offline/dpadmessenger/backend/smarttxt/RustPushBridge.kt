@@ -459,9 +459,11 @@ class RustPushBridge(
                 // together with the plist failure, so "<html" anywhere else can't trigger it.
                 // Sits above the timeout branch so a page that mentions "timeout" still gets
                 // this copy.
+                // Dec 21: "a few seconds" became "a few minutes": on older builds retries 15 s–2 min
+                // apart kept getting the page for 3–25 minutes (matrix-app#55 comment, Dec 21).
                 lower.contains("failed to parse a plist") &&
                     (lower.contains("<html") || lower.contains("doctype html")) ->
-                    "Apple's sign-in server is busy right now. Wait a few seconds and try " +
+                    "Apple's sign-in server is busy right now. Wait a few minutes and try " +
                         "again. It can take a few tries. If it still won't sign in, press report " +
                         "and reach out to us."
                 lower.contains("timed out") || lower.contains("timeout") ->
