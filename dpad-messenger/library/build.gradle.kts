@@ -55,6 +55,8 @@ dependencies {
 
     // Plain-JVM unit tests (Routes and other pure helpers).
     testImplementation("junit:junit:4.13.2")
+    // ChatViewModel tests (matrix-app#63): Dispatchers.setMain for viewModelScope.
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3")
 
     // Core
     api("androidx.core:core-ktx:1.12.0")
