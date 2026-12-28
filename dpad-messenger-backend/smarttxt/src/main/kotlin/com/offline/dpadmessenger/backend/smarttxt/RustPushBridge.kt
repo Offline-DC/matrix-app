@@ -439,6 +439,20 @@ class RustPushBridge(
                 // drop, which fall through to the timeout/connection branches below.
                 lower.contains("bad 2fa code") ->
                     "That verification code didn't work. Request a new code and try again."
+                // matrix-app#61 (Dec 2026): Apple wants the account holder to accept its
+                // updated terms. rustpush reports it as "login_apple_delegates: Failed to
+                // authenticate. Try logging in to account.apple.com … create a new one:
+                // Some(\"This account needs to accept the ToS\")
+                // MOBILEME_TERMS_OF_SERVICE_UPDATE". That matched no branch, and the
+                // fallback's 120-character cap cut the card off at "…or create a" — right
+                // before the words that say what to do — so a customer retried for four days.
+                // Copy follows the CS Bible fix (update the iPhone and accept the terms, or
+                // accept them at account.apple.com). Checked on the raw string, which is
+                // terminal already (isTerminalFailure: "failed to authenticate").
+                lower.contains("mobileme_terms_of_service") || lower.contains("accept the tos") ->
+                    "Apple needs you to accept its new terms first. On your iPhone, update iOS " +
+                        "and accept Apple's terms when asked, or sign in at account.apple.com and " +
+                        "accept them there. Then sign in here again."
                 lower.contains("anisette") || lower.contains("provision") ->
                     "Couldn't reach the activation server$httpHint. This is usually a temporary " +
                         "server-side problem — wait a moment and try again."
