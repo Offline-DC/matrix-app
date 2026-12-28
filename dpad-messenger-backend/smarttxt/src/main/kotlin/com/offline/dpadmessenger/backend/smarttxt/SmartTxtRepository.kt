@@ -15,6 +15,7 @@ import com.offline.dpadmessenger.backend.smarttxt.transport.RegisterResult
 import com.offline.dpadmessenger.backend.smarttxt.transport.RelayWebSocketTransport
 import com.offline.dpadmessenger.data.MessageRepository
 import org.json.JSONObject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -349,7 +350,6 @@ object SmartTxtRepository {
         }
         val store = SmartTxtAccountStore(appContext)
         store.saveConfig(config)
-        _status.value = SmartTxtStatus.REGISTERING
         val request = RegisterRequest(
             config = config,
             appleId = appleId,
@@ -357,8 +357,47 @@ object SmartTxtRepository {
             twoFactorProvider = twoFactorProvider,
             fsaProvider = fsaProvider,
         )
-        return finishRegister(appContext, store, appleId, session().register(request))
+        val result = registerOrRollBack(
+            request = request,
+            send = { session().register(it) },
+            recordEvent = { detail -> SmartTxtEvents.record(appContext, "REGISTER_FAIL", detail) },
+        )
+        return finishRegister(appContext, store, appleId, result)
     }
+
+    /**
+     * Runs one rich registration with [status] at REGISTERING. If the sign-in is
+     * cancelled part-way (the setup screen went away on the 2FA or security-key
+     * step), [status] is rolled back to UNREGISTERED as a failure would be, a
+     * REGISTER_FAIL event is recorded, and the cancellation is rethrown instead of
+     * being reported as a failure (Offline-DC/matrix-app#27). A `withTimeout` firing
+     * is not the user leaving, so it is recorded as a timeout, not "Sign-in
+     * cancelled.", but status is still rolled back. Internal so the cancel path can
+     * be tested without the native library or an Android Context.
+     */
+    internal suspend fun registerOrRollBack(
+        request: RegisterRequest,
+        send: suspend (RegisterRequest) -> RegisterResult,
+        recordEvent: (String) -> Unit,
+    ): RegisterResult {
+        _status.value = SmartTxtStatus.REGISTERING
+        return try {
+            send(request)
+        } catch (e: CancellationException) {
+            _status.value = SmartTxtStatus.UNREGISTERED
+            if (RustPushBridge.isLeftPartWay(e)) {
+                Log.i(TAG, "registration cancelled: sign-in left part-way")
+                recordEvent(RustPushBridge.SIGN_IN_CANCELLED)
+            } else {
+                Log.w(TAG, "registration timed out: ${e.message}")
+                recordEvent(SIGN_IN_TIMED_OUT)
+            }
+            throw e
+        }
+    }
+
+    /** Event detail for a sign-in that a `withTimeout` cancelled (see [registerOrRollBack]). */
+    internal const val SIGN_IN_TIMED_OUT = "Sign-in timed out."
 
     /** Shared post-register persistence for both [register] overloads: on
      *  success save the account, stamp it registered, schedule renewal, bring up
