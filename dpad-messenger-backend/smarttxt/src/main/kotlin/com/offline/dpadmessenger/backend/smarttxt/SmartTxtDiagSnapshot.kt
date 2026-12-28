@@ -62,6 +62,12 @@ internal object SmartTxtDiagSnapshot {
         }
     }
 
+    /** `native.loaded=…`, plus `native.loadError=…` when it didn't load (matrix-app#52). */
+    internal fun nativeLoadLines(loaded: Boolean, loadError: String?): String = buildString {
+        append("native.loaded=").append(loaded).append('\n')
+        if (!loaded) append("native.loadError=").append(loadError ?: "unknown").append('\n')
+    }
+
     private fun iso(ms: Long): String =
         if (ms <= 0L) "-" else SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).format(Date(ms))
 
@@ -123,7 +129,7 @@ internal object SmartTxtDiagSnapshot {
         append("account.handlesConfigured=").append(runCatching { store.handlesConfigured() }.getOrNull()).append('\n')
         append("ui.status=").append(SmartTxtRepository.status.value).append('\n')
         append("ui.pushCertRejected=").append(SmartTxtRepository.pushCertRejected.value).append('\n')
-        append("native.loaded=").append(RustPushNative.loaded).append('\n')
+        append(nativeLoadLines(RustPushNative.loaded, RustPushNative.loadError))
         if (!RustPushNative.loaded) return
         val nRegistered = runCatching { RustPushNative.nativeIsRegistered() }.getOrNull()
         append("native.isRegistered=").append(nRegistered).append('\n')

@@ -25,14 +25,44 @@ import android.util.Log
  */
 object RustPushNative {
 
+    /** Upper bound on [loadError]'s length, so it stays one readable meta.txt line. */
+    internal const val LOAD_ERROR_MAX_CHARS = 360
+    private const val LOAD_ERROR_HEAD_CHARS = 100
+
+    /**
+     * Why `System.loadLibrary("smarttxt_ffi")` failed ("<ExceptionClass>: <message>"), or
+     * null when it loaded. Kept because the one log line written at class init happens
+     * before the diagnostics ring is capturing, so a bundle from a phone showing "iMessage
+     * engine isn't available" used to say `native.loaded=false` and nothing more
+     * (matrix-app#52). Read by [SmartTxtDiagSnapshot] and the repository's create() log.
+     */
+    @Volatile
+    var loadError: String? = null
+        private set
+
     /** True iff `libsmarttxt_ffi.so` loaded. Drives [RustPushBridge.NATIVE_AVAILABLE]. */
     val loaded: Boolean = try {
         System.loadLibrary("smarttxt_ffi")
         Log.i(TAG, "libsmarttxt_ffi.so loaded — native SmartTxt path available")
         true
     } catch (t: Throwable) {
-        Log.i(TAG, "libsmarttxt_ffi.so not present — using relay/mock transport (${t.message})")
+        loadError = describeLoadError(t)
+        Log.w(TAG, "libsmarttxt_ffi.so failed to load — native SmartTxt unavailable ($loadError)")
         false
+    }
+
+    /**
+     * One line, capped: the exception's class and message. Over the cap it keeps the
+     * start AND the end, because Android's "library not found" message is a long
+     * class-loader dump with the verdict (`couldn't find "libsmarttxt_ffi.so"`) last.
+     */
+    internal fun describeLoadError(t: Throwable): String {
+        val line = "${t.javaClass.simpleName}: ${t.message ?: "(no message)"}"
+            .replace('\r', ' ').replace('\n', ' ')
+        if (line.length <= LOAD_ERROR_MAX_CHARS) return line
+        val sep = " … "
+        val tail = LOAD_ERROR_MAX_CHARS - LOAD_ERROR_HEAD_CHARS - sep.length
+        return line.take(LOAD_ERROR_HEAD_CHARS) + sep + line.takeLast(tail)
     }
 
     // ---- lifecycle ----------------------------------------------------------
