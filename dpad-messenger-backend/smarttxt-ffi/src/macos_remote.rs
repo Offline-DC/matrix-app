@@ -269,6 +269,9 @@ impl OSConfig for MacOSConfigRemote {
     }
 
     fn get_normal_ua(&self, item: &str) -> String {
+        if self.icloud_ua.contains("CFNetwork/14") {
+            return format!("{item} CFNetwork/3896.200.41 Darwin/27.2.0")
+        }
         let part = self.icloud_ua.split_once(char::is_whitespace).unwrap().0;
         format!("{item} {part}")
     }
