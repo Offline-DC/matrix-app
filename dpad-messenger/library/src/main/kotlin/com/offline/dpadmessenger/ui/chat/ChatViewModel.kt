@@ -329,12 +329,14 @@ class ChatViewModel(
 }
 
 /**
- * Process-lifetime scope for outgoing media sends.
+ * Process-lifetime scope for outgoing sends (media, voice memos, text, edits, retries).
  *
  * matrix-app#63 (Dec 2026): a customer sent a 5.6 MB video and pressed back while it
  * was finishing. The upload completed, but the send ran in the chat screen's
- * viewModelScope, which is cancelled when the screen's ViewModel is cleared, so the
- * final iMessage never went out ("Job was cancelled") and the bubble showed failed.
+ * viewModelScope, which is cancelled when the screen's ViewModel is cleared. The
+ * blocking native send still ran, but its result was thrown away ("Job was cancelled"
+ * when it returned) and the bubble was marked failed, so the message may well have
+ * been delivered while showing failed, and a retry would have sent it twice.
  * A send the user already started must not depend on them staying on the screen.
  * Text sends, edits and retries use it too (Signal's text send and Smart Txt's
  * attachment retry run their network work in the caller's scope).
