@@ -542,18 +542,17 @@ fn init_logger() {
         // decrypted carrier bundle and the provisioning reply (SIP username, password,
         // IMSI, certificates), rustpush::icloud the KVS records it syncs, and
         // rustpush::ims, rsipstack and epdg the SIP and IKE traffic (Authorization
-        // headers, the line's number, every caller's). They were held at Warn so none
-        // of that reached a log "report" emails to the team. They are wide open now,
-        // at Debug, on the owner's call while the line is debug-only (14 Dec: "just
-        // log everything. Credentials are fine, this is debug-only line"): incoming
-        // calls stopped reaching the line after rustpush re-made its P-CSCF
-        // connection on its own, and at Warn nothing recorded what it re-registered
-        // or what the carrier answered. Back to Warn before the line ships.
-        b.filter(Some("rustpush::vowifi"), log::LevelFilter::Debug);
-        b.filter(Some("rustpush::icloud"), log::LevelFilter::Debug);
-        b.filter(Some("rustpush::ims"), log::LevelFilter::Debug);
-        b.filter(Some("rsipstack"), log::LevelFilter::Debug);
-        b.filter(Some("epdg"), log::LevelFilter::Debug);
+        // headers, the line's number, every caller's). Held at Warn so none of that
+        // reaches a log "report" emails to the team. They were open at Debug while the
+        // line only ran on the owner's own phones (14 to 30 Dec), and went back to Warn
+        // when it shipped to beta testers. Our own `VoWiFi: ...` lines (vowifi.rs,
+        // ims_call.rs) carry no credentials and stay at Info. To chase a line problem
+        // on your own phone, set these five to Debug and raise `with_max_level` below.
+        b.filter(Some("rustpush::vowifi"), log::LevelFilter::Warn);
+        b.filter(Some("rustpush::icloud"), log::LevelFilter::Warn);
+        b.filter(Some("rustpush::ims"), log::LevelFilter::Warn);
+        b.filter(Some("rsipstack"), log::LevelFilter::Warn);
+        b.filter(Some("epdg"), log::LevelFilter::Warn);
         // The TEMPORARY `rustpush::imessage::messages => Debug` directive that
         // stood here (for chasing an iMessage payload bug, "take it back out
         // before shipping") is gone: its `debug!` lines logged whole message
@@ -564,10 +563,10 @@ fn init_logger() {
     };
     android_logger::init_once(
         android_logger::Config::default()
-            // Debug, for the phone-line stack above (its debug note says why); every
-            // other target is still held at Info by the catch-all. To chase something
-            // else at debug, name the module there — never one that logs message text.
-            .with_max_level(log::LevelFilter::Debug)
+            // Info: no directive above asks for more. To chase something at
+            // debug, raise this AND name the module (see the note above) — and
+            // never for a module that logs message text.
+            .with_max_level(log::LevelFilter::Info)
             .with_filter(filter)
             .with_tag("SmartTxtRust")
             // Every line, ours and rustpush's, goes out scrubbed
