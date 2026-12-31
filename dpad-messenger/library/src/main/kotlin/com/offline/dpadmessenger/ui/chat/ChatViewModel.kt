@@ -9,6 +9,9 @@ import com.offline.dpadmessenger.data.Room
 import com.offline.dpadmessenger.data.SmsThreadInfo
 import com.offline.dpadmessenger.data.TimelineItem
 import com.offline.dpadmessenger.ui.util.buildTimeline
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +41,9 @@ import kotlinx.coroutines.launch
 class ChatViewModel(
     private val repository: MessageRepository,
     private val roomId: String,
+    /** Where sends (text, edits, retries, photos, videos, voice memos) run. Not
+     *  [viewModelScope]: see [OutgoingSends]. */
+    private val sendScope: CoroutineScope = OutgoingSends.scope,
 ) : ViewModel() {
 
     private val _room = MutableStateFlow<Room?>(null)
@@ -188,11 +194,16 @@ class ChatViewModel(
         // whole network round-trip.
         _replyTarget.value = null
         _editTarget.value = null
-        viewModelScope.launch {
+        // sendScope, not viewModelScope (matrix-app#63): Signal's sendMessage does its
+        // network call in the caller's scope, so leaving the chat right after pressing
+        // send cancelled it. Locals, so the long-lived lambda doesn't hold the ViewModel.
+        val repo = repository
+        val room = roomId
+        sendScope.launch {
             if (edit != null) {
-                repository.editMessage(roomId, edit.id, text)
+                repo.editMessage(room, edit.id, text)
             } else {
-                repository.sendMessage(roomId, text, replyId)
+                repo.sendMessage(room, text, replyId)
             }
         }
     }
@@ -244,7 +255,10 @@ class ChatViewModel(
 
     /** Re-send a failed message. */
     fun resend(messageId: String) {
-        viewModelScope.launch { repository.resendMessage(roomId, messageId) }
+        // sendScope (matrix-app#63): a retried photo re-uploads inline here.
+        val repo = repository
+        val room = roomId
+        sendScope.launch { repo.resendMessage(room, messageId) }
     }
 
     /** True if this repo can send attachments (drives the composer "+" button). */
@@ -279,12 +293,13 @@ class ChatViewModel(
         // inherits this reply.
         val replyId = _replyTarget.value?.id
         _replyTarget.value = null
-        viewModelScope.launch {
-            runCatching { sender.sendAttachment(roomId, contentUri, caption?.trim()?.ifBlank { null }, replyId) }
+        val room = roomId // a local, so the long-lived lambda doesn't hold the ViewModel
+        sendScope.launch {
+            runCatching { sender.sendAttachment(room, contentUri, caption?.trim()?.ifBlank { null }, replyId) }
                 // Was a bare runCatching {}: any failure in the whole attachment
                 // path vanished here with no trace anywhere.
-                .onFailure { android.util.Log.w("IMsgUiFlow", "sendAttachment failed room=$roomId", it) }
-                .onSuccess { if (!it) android.util.Log.w("IMsgUiFlow", "sendAttachment returned false room=$roomId") }
+                .onFailure { android.util.Log.w("IMsgUiFlow", "sendAttachment failed room=$room", it) }
+                .onSuccess { if (!it) android.util.Log.w("IMsgUiFlow", "sendAttachment returned false room=$room") }
         }
     }
 
@@ -292,10 +307,11 @@ class ChatViewModel(
     fun sendVoiceMemo(filePath: String) {
         val sender = repository as? com.offline.dpadmessenger.data.AttachmentSender ?: return
         val uri = android.net.Uri.fromFile(java.io.File(filePath)).toString()
-        viewModelScope.launch {
-            runCatching { sender.sendAttachment(roomId, uri) }
-                .onFailure { android.util.Log.w("IMsgUiFlow", "sendVoiceMemo failed room=$roomId", it) }
-                .onSuccess { if (!it) android.util.Log.w("IMsgUiFlow", "sendVoiceMemo returned false room=$roomId") }
+        val room = roomId
+        sendScope.launch {
+            runCatching { sender.sendAttachment(room, uri) }
+                .onFailure { android.util.Log.w("IMsgUiFlow", "sendVoiceMemo failed room=$room", it) }
+                .onSuccess { if (!it) android.util.Log.w("IMsgUiFlow", "sendVoiceMemo returned false room=$room") }
         }
     }
 
@@ -310,4 +326,25 @@ class ChatViewModel(
             }
         }
     }
+}
+
+/**
+ * Process-lifetime scope for outgoing sends (media, voice memos, text, edits, retries).
+ *
+ * matrix-app#63 (Dec 2026): a customer sent a 5.6 MB video and pressed back while it
+ * was finishing. The upload completed, but the send ran in the chat screen's
+ * viewModelScope, which is cancelled when the screen's ViewModel is cleared. The
+ * blocking native send still ran, but its result was thrown away ("Job was cancelled"
+ * when it returned) and the bubble was marked failed, so the message may well have
+ * been delivered while showing failed, and a retry would have sent it twice.
+ * A send the user already started must not depend on them staying on the screen.
+ * Text sends, edits and retries use it too (Signal's text send and Smart Txt's
+ * attachment retry run their network work in the caller's scope).
+ * Main.immediate, the same dispatcher viewModelScope used: the repositories switch to
+ * IO themselves and some of their bookkeeping assumes it starts on Main.
+ * SupervisorJob: one failed send doesn't cancel the others. Each launch ends when its
+ * send ends, so nothing is kept alive after that.
+ */
+internal object OutgoingSends {
+    val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 }
