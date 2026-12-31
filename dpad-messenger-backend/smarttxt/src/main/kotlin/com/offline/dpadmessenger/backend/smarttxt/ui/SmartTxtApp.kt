@@ -22,6 +22,10 @@ import com.offline.dpadmessenger.backend.smarttxt.SmartTxtLogRing
 import com.offline.dpadmessenger.backend.core.store.MigrationStatus
 import com.offline.dpadmessenger.backend.smarttxt.SmartTxtRepository
 import com.offline.dpadmessenger.backend.smarttxt.SmartTxtStatus
+import com.offline.dpadmessenger.backend.smarttxt.vowifi.VoWiFi
+import com.offline.dpadmessenger.backend.smarttxt.vowifi.VoWiFiManagerState
+import com.offline.dpadmessenger.backend.smarttxt.vowifi.VoWiFiState
+import com.offline.dpadmessenger.backend.smarttxt.vowifi.readableVowifiBundle
 import com.offline.dpadmessenger.data.MessageRepository
 import com.offline.dpadmessenger.data.ReadReceiptSettings
 import com.offline.dpadmessenger.data.RetentionSettings
@@ -281,6 +285,34 @@ private fun SmartTxtChat(
     // so this row is what stops it asking on every call.
     var defaultCalling by remember { mutableStateOf(SmartTxtCallPreference.defaultCalling(context)) }
 
+    // Calls on the iPhone's line ("Calls with <number>"). The switch appears once the
+    // iPhone has offered its line AND an offer's number can be read: while off it is for
+    // the newest offer whose number reads, while on for the line in use. Read for each
+    // change in the offers and each time Settings is shown, and again when the native
+    // manager comes up (readyTick), since a read before that can't succeed. No offer
+    // reading hides the switch; the native side logs why. On runs
+    // activation (up to a couple of minutes, in VoWiFi's own scope so leaving Settings
+    // doesn't abandon it); off just takes the line down.
+    val vowifiState by VoWiFiManagerState.state.collectAsState()
+    val vowifiReady by VoWiFi.readyTick.collectAsState()
+    var settingsShown by remember { mutableStateOf(0) }
+    val turningOn by VoWiFi.turningOn.collectAsState()
+    // The bundle the switch is for, and its number formatted for display.
+    var otherLine by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val candidates = when (val s = vowifiState) {
+        is VoWiFiState.Active -> listOf(s.bundleId)
+        is VoWiFiState.Disabled -> s.offers
+        VoWiFiState.NotActivated -> emptyList()
+    }
+    LaunchedEffect(candidates, vowifiReady, settingsShown) {
+        otherLine = readableVowifiBundle(candidates)?.let { (bundle, number) ->
+            bundle to (android.telephony.PhoneNumberUtils.formatNumber(number, java.util.Locale.getDefault().country) ?: number)
+        }
+    }
+    LaunchedEffect(Unit) {
+        VoWiFi.turnOnFailures.collect { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+    }
+
     var debugToggleCount by remember { mutableStateOf(0) }
     var debugLastToggleMs by remember { mutableStateOf(0L) }
     var showDebug by remember { mutableStateOf(false) }
@@ -315,6 +347,21 @@ private fun SmartTxtChat(
                     "SmartTxtDebug",
                     "DEBUG_MENU unlocked (24-hour toggle x" + DEBUG_TOGGLE_COUNT + ")",
                 )
+            }
+        },
+        // A line that is ON keeps its switch even when the number can't be read right
+        // now (the iCloud side is down, say): hiding it would leave no way to turn
+        // the line off.
+        onSettingsShown = { settingsShown++ },
+        otherLineNumber = otherLine?.second
+            ?: if (vowifiState is VoWiFiState.Active) "your iPhone's number" else null,
+        otherLineOn = vowifiState is VoWiFiState.Active,
+        otherLineBusy = turningOn,
+        onOtherLineChange = { on ->
+            if (!on) {
+                VoWiFi.turnOff()
+            } else {
+                otherLine?.first?.let { VoWiFi.turnOn(SmartTxtRepository.session(), it) }
             }
         },
         defaultCallingOptions = DefaultCalling.entries.map { it.storedValue to it.label },

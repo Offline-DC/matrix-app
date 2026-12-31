@@ -4,6 +4,7 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -97,6 +98,15 @@ fun DpadMessengerApp(
     defaultCallingOptions: List<Pair<String, String>> = emptyList(),
     defaultCalling: String = "",
     onDefaultCallingChange: ((String) -> Unit)? = null,
+    /** The "Calls with <number>" switch (another device's line) — see the same-named
+     *  params on [SettingsScreen]. Passed straight through. */
+    otherLineNumber: String? = null,
+    otherLineOn: Boolean = false,
+    otherLineBusy: Boolean = false,
+    onOtherLineChange: ((Boolean) -> Unit)? = null,
+    /** Called each time Settings is shown, so the host can re-read what it shows there
+     *  that can change while the app runs (the other line's number). */
+    onSettingsShown: (() -> Unit)? = null,
     /** Force an IDS re-registration now (periodic renewal, on demand). Adds a
      *  "Re-register now" row to Settings when set; null hides it. */
     onReregister: (() -> Unit)? = null,
@@ -258,6 +268,7 @@ fun DpadMessengerApp(
                 )
             }
             composable(Routes.SETTINGS) {
+                LaunchedEffect(Unit) { onSettingsShown?.invoke() }
                 SettingsScreen(
                     onBack = { nav.popBackStack() },
                     onLogout = {
@@ -296,6 +307,10 @@ fun DpadMessengerApp(
                     defaultCallingOptions = defaultCallingOptions,
                     defaultCalling = defaultCalling,
                     onDefaultCallingChange = onDefaultCallingChange,
+                    otherLineNumber = otherLineNumber,
+                    otherLineOn = otherLineOn,
+                    otherLineBusy = otherLineBusy,
+                    onOtherLineChange = onOtherLineChange,
                     onReregister = onReregister,
                     onForceTokenRefresh = onForceTokenRefresh,
                     onCheckPairing = onCheckPairing,

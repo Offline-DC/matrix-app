@@ -115,7 +115,7 @@ impl InboundQueue {
             let victim = self
                 .events
                 .iter()
-                .position(|e| e.get("type").and_then(|t| t.as_str()) != Some("sms_activation"))
+                .position(|e| !is_control_event(e))
                 .unwrap_or(0);
             let Some(dropped) = self.events.remove(victim) else { break };
             if let Some(guid) = dropped.get("guid").and_then(|g| g.as_str()) {
@@ -381,6 +381,15 @@ impl IngestActivity {
             "ancillary": self.ancillary,
         })
     }
+}
+
+/// A one-off control event the cap must not evict: nothing re-delivers it, because it
+/// has no guid for Apple's replay to bring back. `sms_activation`, and the VoWiFi
+/// manager's `vowifi_*` events — losing a `vowifi_activation_ready` in a catch-up burst
+/// would leave the line on credentials the SIM phone has already replaced.
+fn is_control_event(e: &Value) -> bool {
+    let t = e.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    t == "sms_activation" || t.starts_with("vowifi_")
 }
 
 #[cfg(test)]

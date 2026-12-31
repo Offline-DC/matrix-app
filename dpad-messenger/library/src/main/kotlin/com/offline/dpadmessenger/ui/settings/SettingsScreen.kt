@@ -106,6 +106,18 @@ fun SettingsScreen(
     defaultCallingOptions: List<Pair<String, String>> = emptyList(),
     defaultCalling: String = "",
     onDefaultCallingChange: ((String) -> Unit)? = null,
+    /** Calls on another device's line — the user's iPhone number, over Wi-Fi. A
+     *  switch under "Calls", hidden unless BOTH [onOtherLineChange] is set and
+     *  [otherLineNumber] is known: the host passes the number only once it can read
+     *  it, and a switch that can't say whose line it turns on shouldn't be pressed.
+     *  [otherLineNumber] arrives display-formatted. While [otherLineBusy] (turning
+     *  on takes up to a couple of minutes) presses are ignored and the subtitle says
+     *  what is happening. Like the calling picker, this module renders the switch
+     *  and knows nothing about what it does. */
+    otherLineNumber: String? = null,
+    otherLineOn: Boolean = false,
+    otherLineBusy: Boolean = false,
+    onOtherLineChange: ((Boolean) -> Unit)? = null,
     /** Force an IDS re-registration now. Shows a "Re-register now" row when set;
      *  null hides it. Host handles the result feedback.
      *
@@ -275,6 +287,20 @@ fun SettingsScreen(
                         onClick = { onAutoDeleteDaysChange(next) },
                     )
                 }
+            }
+            if (onOtherLineChange != null && otherLineNumber != null) {
+                SettingHeader("Calls")
+                ToggleRow(
+                    title = "Calls with $otherLineNumber",
+                    subtitle = if (otherLineBusy) {
+                        "Turning on\u2026 keep your iPhone nearby and on."
+                    } else {
+                        "Make and take calls with your iPhone's number over Wi-Fi. " +
+                            "Your iPhone has to stay on."
+                    },
+                    checked = otherLineOn,
+                    onCheckedChange = { on -> if (!otherLineBusy) onOtherLineChange(on) },
+                )
             }
             // Log out kept last so it's the bottom-most action.
             SettingHeader("Account")

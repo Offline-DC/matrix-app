@@ -64,6 +64,11 @@ object RelayProtocol {
      *  start while the saved state says on. Repeats are expected and harmless. */
     const val P_SMS_ACTIVATION = "sms_activation"
 
+    /** Prefix of the VoWiFi manager's events (calls on the iPhone's line):
+     *  `vowifi_ready`, `vowifi_new_bundle_key`, `vowifi_current_bundles`,
+     *  `vowifi_activation_ready`. Native-only; handed to `vowifi.VoWiFi`. */
+    const val P_VOWIFI_PREFIX = "vowifi_"
+
     const val T_ACK = "ack"
 
     /** Lenient JSON shared by all transports (forward-compatible with relay
