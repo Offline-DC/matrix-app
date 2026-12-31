@@ -303,6 +303,11 @@ object RustPushNative {
         // Forwarding belongs to the registration being abandoned (the native side
         // clears its own copy too).
         SmartTxtLoginBridge.setSmsForwardingOn(false)
+        // So does the iPhone line: the native logout drops the line, the VoWiFi
+        // manager and their sealed files, and a saved "on" left behind here would
+        // keep retrying a config nothing can open any more. Here rather than at each
+        // caller, because a fresh sign-in logs out through this too.
+        com.offline.dpadmessenger.backend.smarttxt.vowifi.VoWiFi.logout()
         if (loaded) runCatching { nativeLogout() }
     }
 
@@ -362,6 +367,47 @@ object RustPushNative {
         if (loaded) runCatching { nativeRegisterState() }
             .getOrElse { """{"state":"unknown","error":"${it.message?.replace('"', '\'')}"}""" }
         else """{"state":"unknown","error":"native library not loaded"}"""
+
+    // ---- calls on the iPhone's line (VoWiFi) ---------------------------------
+    // Driven by the `vowifi` package (VoWiFiLine, ImsLine, the settings switch); see
+    // smarttxt-ffi's vowifi.rs and ims_call.rs. Everything returning a String returns
+    // JSON with either the result or `{"error":"…"}`, and every call blocks — never
+    // call one on the main thread. A config is the SEALED provisioning the activate
+    // calls return; it is opaque on this side.
+
+    /** The iPhone's number for a bundle: `{"number":"+1…"}`. */
+    external fun nativeVowifiBundleNumber(bundleId: String): String
+
+    /** Switch the line on (PIN exchange, wait for the iPhone, provision):
+     *  `{"config":"…"}`. Up to two minutes. */
+    external fun nativeVowifiActivate(bundleId: String): String
+
+    /** Provision again after the iPhone changed the line: `{"config":"…"}`. */
+    external fun nativeVowifiReactivate(bundleId: String): String
+
+    /** Answer a new key for the bundle in use: `{"ok":true}`. */
+    external fun nativeVowifiExchangeKey(bundleId: String): String
+
+    /** Register the line: `{"handle":N}`. [listener] is called on native threads. */
+    external fun nativeVowifiConnectSip(config: String, listener: com.offline.dpadmessenger.backend.smarttxt.vowifi.ImsLineListener): String
+    external fun nativeVowifiDestroySip(handle: Long)
+
+    /** `{"callId":"…"}`. */
+    external fun nativeVowifiPlaceCall(handle: Long, number: String): String
+    external fun nativeVowifiAccept(handle: Long, callId: String): Boolean
+    external fun nativeVowifiHangUp(handle: Long, callId: String)
+
+    /** `{"codec":"AMR"|"AMR-WB","sampleRate":N,"mode":N}`. */
+    external fun nativeVowifiStartMedia(handle: Long, callId: String): String
+    external fun nativeVowifiSetMuted(handle: Long, callId: String, muted: Boolean)
+    external fun nativeVowifiKeyDown(handle: Long, callId: String, digit: Int)
+    external fun nativeVowifiKeyUp(handle: Long, callId: String)
+
+    /** One received AMR frame (storage format), or null after [timeoutMs]. */
+    external fun nativeVowifiReadFrame(handle: Long, callId: String, timeoutMs: Int): ByteArray?
+
+    /** One encoded AMR frame (storage format) to send. */
+    external fun nativeVowifiWriteFrame(handle: Long, callId: String, frame: ByteArray)
 
     /** Null-safe [nativeHandles]: returns an empty list rather than throwing when
      *  the `.so` is missing or no client is up. */

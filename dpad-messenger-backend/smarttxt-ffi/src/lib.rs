@@ -94,6 +94,11 @@ const IDS_SERVICES: &[&IDSService] = &[
 mod macos_remote;
 use macos_remote::MacOSConfigRemote;
 
+// Calls on the user's iPhone line over Wi-Fi: the iCloud/KVS side and the bundle
+// activation (vowifi.rs), and the SIP line with its calls and audio (ims_call.rs).
+mod vowifi;
+mod ims_call;
+
 // Anisette straight out of the box (do NOT reimplement). With the `remote-anisette-v3`
 // feature, `DefaultAnisetteProvider` = RemoteAnisetteProviderV3 (a remote anisette
 // server, default https://ani.sidestore.io) and `default_provider` builds it. We
@@ -533,6 +538,22 @@ fn init_logger() {
         // and recovery URLs that carry the Apple ID. Its warn/error lines still come
         // through (10 Nov review).
         b.filter(Some("icloud_auth"), log::LevelFilter::Warn);
+        // The phone-line stack logs credentials at Info: rustpush::vowifi prints the
+        // decrypted carrier bundle and the provisioning reply (SIP username, password,
+        // IMSI, certificates), rustpush::icloud the KVS records it syncs, and
+        // rustpush::ims, rsipstack and epdg the SIP and IKE traffic (Authorization
+        // headers, the line's number, every caller's). They were held at Warn so none
+        // of that reached a log "report" emails to the team. They are wide open now,
+        // at Debug, on the owner's call while the line is debug-only (14 Dec: "just
+        // log everything. Credentials are fine, this is debug-only line"): incoming
+        // calls stopped reaching the line after rustpush re-made its P-CSCF
+        // connection on its own, and at Warn nothing recorded what it re-registered
+        // or what the carrier answered. Back to Warn before the line ships.
+        b.filter(Some("rustpush::vowifi"), log::LevelFilter::Debug);
+        b.filter(Some("rustpush::icloud"), log::LevelFilter::Debug);
+        b.filter(Some("rustpush::ims"), log::LevelFilter::Debug);
+        b.filter(Some("rsipstack"), log::LevelFilter::Debug);
+        b.filter(Some("epdg"), log::LevelFilter::Debug);
         // The TEMPORARY `rustpush::imessage::messages => Debug` directive that
         // stood here (for chasing an iMessage payload bug, "take it back out
         // before shipping") is gone: its `debug!` lines logged whole message
@@ -543,10 +564,10 @@ fn init_logger() {
     };
     android_logger::init_once(
         android_logger::Config::default()
-            // Info: no directive above asks for more. To chase something at
-            // debug, raise this AND name the module (see the note above) — and
-            // never for a module that logs message text.
-            .with_max_level(log::LevelFilter::Info)
+            // Debug, for the phone-line stack above (its debug note says why); every
+            // other target is still held at Info by the catch-all. To chase something
+            // else at debug, name the module there — never one that logs message text.
+            .with_max_level(log::LevelFilter::Debug)
             .with_filter(filter)
             .with_tag("SmartTxtRust")
             // Every line, ours and rustpush's, goes out scrubbed
@@ -2134,6 +2155,10 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
     _env: JNIEnv,
     _class: JClass,
 ) {
+    // The VoWiFi manager holds an interest token and a KVS watch on THIS connection;
+    // left alive it would keep the old connection resource (and its reconnect loop)
+    // running beside the next one. The SIP line is not tied to APNs and stays up.
+    vowifi::stop();
     let mut s = st();
     s.connected = false;
     s.connection = None;
@@ -2191,7 +2216,15 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
     // went out to nowhere and the iPhone's 6.8 could be told "allowed" falsely
     // (9 Nov forwarding investigation).
     SMS_ACTIVE.store(false, Ordering::SeqCst);
-    for f in ["config.plist", "keystore.plist", "creds.json", "id_cache.plist", "sms_active", "send_handle"] {
+    // Calls on other devices belong to the login: the line goes down, the manager goes,
+    // and so do the GSA session, iCloud state and VoWiFi secrets (vowifi::VOWIFI_FILES).
+    // Their writers check SIGNOUT_GEN (bumped above), so nothing writes them back.
+    vowifi::stop();
+    ims_call::destroy_all();
+    for f in ["config.plist", "keystore.plist", "creds.json", "id_cache.plist", "sms_active", "send_handle"]
+        .into_iter()
+        .chain(vowifi::VOWIFI_FILES.iter().copied())
+    {
         match std::fs::remove_file(Path::new(&dir).join(f)) {
             Ok(()) => log::info!("nativeLogout: deleted {f}"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2264,10 +2297,15 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
     // Clone for the async closure; the originals are stored in state below.
     let apple_c = apple.clone();
     let pw_c = pw_hash.clone();
+    // The GSA session is persisted as it changes (icloud-auth's PersistAccountData):
+    // tokens and the continuation key that later relogs use instead of a password, so
+    // the iCloud side (calls on other devices) keeps working across restarts. No
+    // password or password hash is in it. See vowifi::gsa_writer.
+    let persist = vowifi::gsa_writer(&dir);
     let result = block_on_timeout(90, "Login timed out — the anisette/Apple server didn't respond", async move {
         let gsa = os_config.get_gsa_config(&*connection.state.read().await, false);
         let anisette = default_provider(gsa.clone(), Path::new(&dir).join("anisette"));
-        let mut account = rustpush::AppleAccount::new_with_anisette(gsa, anisette)
+        let mut account = rustpush::AppleAccount::new_with_anisette(gsa, anisette, None, persist)
             .map_err(|e| format!("new_with_anisette: {e}"))?;
         log::info!("nativeAuthenticate: calling login_email_pass… (anisette + GSA round-trip)");
         let state = account
@@ -2524,6 +2562,7 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
     // Kept for the save below: `connection` moves into the registration future.
     let reg_connection = connection.clone();
 
+    let icloud_dir = dir.clone();
     let result = block_on_timeout(120, "Registration timed out — anisette/Apple/NAC server didn't respond", async move {
         // OpenBubbles emits a liveness/postdata beacon after login and BEFORE asking
         // for delegates (api.rs:2178; again on restore at :677). Smart Txt never sent
@@ -2589,6 +2628,19 @@ pub extern "system" fn Java_com_offline_dpadmessenger_backend_smarttxt_RustPushN
             .await
             .map_err(|e| format!("register: {e}"))?;
         log::info!("nativeRegister: ✅ registered {} user(s)", users.len());
+        // The iCloud side for calls on other devices: a SEPARATE MobileMe delegate
+        // request, best effort and bounded, so an iCloud refusal or a slow reply can
+        // never fail an iMessage sign-in that has already succeeded. See
+        // vowifi::prepare_icloud_after_login.
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            vowifi::prepare_icloud_after_login(&account, os_config.as_ref(), &icloud_dir),
+        )
+        .await
+        .is_err()
+        {
+            log::warn!("VoWiFi: MobileMe delegate timed out — calls on other devices unavailable until the next sign-in");
+        }
         Ok::<_, String>((users, identity))
     });
 
@@ -3255,6 +3307,10 @@ async fn build_client_and_receive(
     // posture, on a delay, because everything logged in THIS function lands before the
     // log ring attaches and has never once appeared in a captured bundle.
     spawn_startup_summary(&client, my_gen);
+    // Calls on other devices: build the iCloud clients and the VoWiFi manager for this
+    // client, in the background (KVS needs CloudKit round trips first). Same generation
+    // guard as the watchers above.
+    vowifi::start(dir.clone(), os_config.clone(), connection.clone(), client.clone(), my_gen);
     rt().spawn(async move {
         loop {
             if RECV_GEN.load(Ordering::SeqCst) != my_gen {
@@ -3270,6 +3326,10 @@ async fn build_client_and_receive(
             }
             match received {
                 Ok(apns_msg) => {
+                    // The VoWiFi manager's share: KVS change pushes and the SIM phone's
+                    // key/PIN messages. Spawned inside, so it never holds up the order
+                    // below.
+                    vowifi::dispatch(&apns_msg);
                     // Handle each message in its OWN task so a panic inside rustpush
                     // is contained (surfaced as a JoinError, not a process abort) —
                     // but AWAIT it before taking the next message, so messages are

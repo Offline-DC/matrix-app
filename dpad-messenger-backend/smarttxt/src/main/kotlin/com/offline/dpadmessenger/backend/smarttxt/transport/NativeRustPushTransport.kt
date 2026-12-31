@@ -279,7 +279,18 @@ class NativeRustPushTransport(
         val renames = ArrayList<TransportEvent.ChatRenamed>()
         for (el in arr) {
             val obj = el.jsonObject
-            when (obj["type"]?.jsonPrimitive?.content) {
+            val type = obj["type"]?.jsonPrimitive?.content
+            if (type != null && type.startsWith(RelayProtocol.P_VOWIFI_PREFIX)) {
+                // The VoWiFi manager's events go to its state machine, not the chat
+                // stream. Handled synchronously and cheaply there (it only updates
+                // state and launches its own work), so the poll isn't held up.
+                runCatching {
+                    com.offline.dpadmessenger.backend.smarttxt.vowifi.VoWiFi
+                        .onManagerEvent(type, org.json.JSONObject(obj.toString()))
+                }.onFailure { Log.w(TAG, "vowifi event failed: ${it.javaClass.simpleName}") }
+                continue
+            }
+            when (type) {
                 RelayProtocol.P_REGISTRATION_STATE -> {
                     // Pushed by rustpush's own resource_state watch channel, so a
                     // terminal failure reaches the UI within one poll tick instead of

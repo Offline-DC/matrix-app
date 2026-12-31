@@ -298,6 +298,13 @@ object SmartTxtRepository {
             store.isSeeded() -> SmartTxtStatus.SEEDED
             else -> SmartTxtStatus.UNREGISTERED
         }
+        // Calls on the iPhone's line: load its saved state and, if it is switched on,
+        // bring the line up. Here because every route that starts Smart Txt's
+        // connection — launcher start, sign-in, the OpenBubbles transfer — comes
+        // through create(), and the line must be up whenever the phone is. Only once
+        // the native side is initialised: the line's config is sealed with its
+        // keystore, which nativeInit is what opens.
+        if (nativeInited) com.offline.dpadmessenger.backend.smarttxt.vowifi.VoWiFi.start(appContext)
         return SmartTxtMessageRepository(session(), appContext).also { instance = it }
     }
 

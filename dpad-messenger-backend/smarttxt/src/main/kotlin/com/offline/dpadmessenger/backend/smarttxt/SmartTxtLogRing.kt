@@ -119,6 +119,19 @@ internal object SmartTxtLogRing {
         "RustPushBridge",
         "RustPushNative",
         "ObMigrator",
+        // The borrowed phone line (vowifi/): its keeper, saved state and audio here,
+        // and the dialer half in the launcher (ImsBackend and friends) — same
+        // process, so a plain logcat sees them. Its native side is SmartTxtRust.
+        "VoWiFi",
+        "VoWiFiLine",
+        "VoWiFiState",
+        "ImsLine",
+        "ImsAudio",
+        "ImsBackend",
+        "ImsCallLog",
+        "ImsCallSounds",
+        "ImsCallService",
+        "InCall",
     )
 
     /**
